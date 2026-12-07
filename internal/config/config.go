@@ -82,20 +82,16 @@ func Load() *Config {
 		ImageTTL:         time.Duration(envInt("IMAGE_TTL_HOURS", 24)) * time.Hour,
 		LogRetentionDays: envInt("LOG_RETENTION_DAYS", 30),
 	}
-	c.ModelMap = map[string]string{
-		"gpt-image-2":      def,
-		"gpt-image-1.5":    def,
-		"gpt-image-1":      def,
-		"gpt-image-1-mini": def,
-		"dall-e-3":         def,
-		"dall-e-2":         def,
-	}
+	// 默认不做任何模型名映射：请求里的 model 原样透传给上游。
+	// 内置的 gpt-image-*/dall-e-* 别名映射已取消；如需恢复，在 MODEL_MAP 中显式配置，例如
+	//   MODEL_MAP=gpt-image-2=z-image-turbo,dall-e-3=z-image-turbo
+	c.ModelMap = map[string]string{}
 	for _, kv := range splitList(env("MODEL_MAP", "")) {
 		if k, v, ok := strings.Cut(kv, "="); ok {
 			c.ModelMap[strings.TrimSpace(k)] = strings.TrimSpace(v)
 		}
 	}
-	c.QualitySteps = map[string]int{"low": 6, "medium": 9, "high": 12}
+	c.QualitySteps = map[string]int{"low": 6, "medium": 9, "high": 12, "xhigh": 16, "max": 20}
 	for _, kv := range splitList(env("QUALITY_STEPS", "")) {
 		if k, v, ok := strings.Cut(kv, "="); ok {
 			if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {

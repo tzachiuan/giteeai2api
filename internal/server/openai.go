@@ -98,7 +98,7 @@ func (s *Server) normalize(r *ImageReq) error {
 		return errors.New("'prompt' is too long, maximum is 32000 characters")
 	}
 	if r.Model == "" {
-		r.Model = "gpt-image-2"
+		r.Model = s.cfg.DefaultModel
 	}
 	if r.N == 0 {
 		r.N = 1
@@ -106,12 +106,13 @@ func (s *Server) normalize(r *ImageReq) error {
 	if r.N < 1 || r.N > 10 {
 		return errors.New("'n' must be between 1 and 10")
 	}
-	switch r.Quality {
+	switch q := strings.ToLower(strings.TrimSpace(r.Quality)); q {
 	case "", "auto", "standard":
 		r.Quality = "medium"
 	case "hd":
 		r.Quality = "high"
-	case "low", "medium", "high":
+	case "low", "medium", "high", "xhigh", "max":
+		r.Quality = q
 	default:
 		return fmt.Errorf("invalid 'quality': %q", r.Quality)
 	}
@@ -179,7 +180,7 @@ func (s *Server) upstreamModel(m string, edit bool) string {
 func estimateUsage(r *ImageReq, images, inputImages int) map[string]any {
 	text := (len(r.Prompt) + 3) / 4
 	imgIn := inputImages * 323
-	per := map[string]float64{"low": 272, "medium": 1056, "high": 4160}[r.Quality]
+	per := map[string]float64{"low": 272, "medium": 1056, "high": 4160, "xhigh": 8192, "max": 16384}[r.Quality]
 	out := int(per*float64(r.width*r.height)/(1024*1024)) * images
 	return map[string]any{
 		"input_tokens":         text + imgIn,

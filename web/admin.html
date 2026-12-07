@@ -150,12 +150,12 @@ pre{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padd
     <h3>在线测试 /v1/images/generations</h3>
     <div class="row" style="margin-bottom:10px">
       <select id="pKey" style="min-width:260px"></select>
-      <select id="pModel"><option>gpt-image-2</option><option>gpt-image-1</option><option>dall-e-3</option><option>z-image-turbo</option></select>
+      <select id="pModel"><option>z-image-turbo</option></select>
       <select id="pSize">
         <option value="auto">auto</option><option>1024x1024</option><option>1536x1024</option><option>1024x1536</option>
         <option>2048x2048</option><option>2048x1152</option><option>1152x2048</option><option>2048x1536</option><option>1536x2048</option>
       </select>
-      <select id="pQuality"><option>auto</option><option>low</option><option>medium</option><option>high</option></select>
+      <select id="pQuality"><option>auto</option><option>low</option><option>medium</option><option>high</option><option>xhigh</option><option>max</option></select>
       <select id="pFormat"><option>png</option><option>jpeg</option></select>
       <input id="pN" type="number" value="1" min="1" max="10" style="width:70px" title="数量 n">
     </div>
@@ -389,7 +389,10 @@ async function play() {
   try {
     const r = await fetch('/v1/images/generations', {method: 'POST', headers: {'Content-Type': 'application/json', Authorization: 'Bearer ' + key},
       body: JSON.stringify({model: $('#pModel').value, prompt: $('#pPrompt').value, size: $('#pSize').value, quality: $('#pQuality').value, output_format: $('#pFormat').value, n: +$('#pN').value || 1})});
-    const j = await r.json();
+    const raw = await r.text();
+    let j;
+    try { j = raw ? JSON.parse(raw) : {}; }
+    catch { throw new Error(`HTTP ${r.status}: ${raw.slice(0, 300) || '响应不是有效 JSON'}`); }
     if (!r.ok) throw new Error(j.error?.message || 'HTTP ' + r.status);
     const mime = j.output_format === 'jpeg' ? 'image/jpeg' : 'image/png';
     const ext = j.output_format === 'jpeg' ? 'jpg' : 'png';
@@ -409,17 +412,21 @@ async function play() {
 // ---------- 文档 ----------
 async function loadDocs() {
   const c = await api('/config'), base = location.origin;
+  const mapEntries = Object.entries(c.model_map || {});
+  const mapText = mapEntries.length ? mapEntries.map(([k, v]) => `<code class="mono">${esc(k)}</code> → ${esc(v)}`).join('，') : '无（未配置映射，模型名原样透传给 Gitee AI，可直接在 <code class="mono">MODEL_MAP</code> 中配置别名）';
+  const qLabel = {auto: '自动', low: '低', medium: '中', high: '高', xhigh: '极高', max: '最高'};
+  const qText = Object.entries(c.quality_steps).sort((a, b) => a[1] - b[1]).map(([k, v]) => `${qLabel[k] ? qLabel[k] + ' ' : ''}<code class="mono">${esc(k)}</code>=${v} 步`).join('，');
   $('#docBody').innerHTML = `
   <p><b>Base URL</b>：<code class="mono">${base}/v1</code>　<b>鉴权</b>：<code class="mono">Authorization: Bearer sk-xxx</code>（或 <code class="mono">x-api-key: sk-xxx</code>，在「API 密钥」创建）</p>
-  <p><b>模型映射</b>：${Object.entries(c.model_map).map(([k, v]) => `<code class="mono">${esc(k)}</code> → ${esc(v)}`).join('，')}；未命中映射的模型名原样透传给 Gitee AI。</p>
+  <p><b>模型映射</b>：${mapText}。</p>
   <p><b>尺寸限制</b>：最大支持 <b>${c.max_side}×${c.max_side}</b>（单边最小 256，超出 ${c.max_side}×${c.max_side} 直接返回 <code class="mono">400 invalid_value</code>，宽高自动 16 对齐，宽高比 ≤ 3:1）；<code class="mono">size=auto</code> 或省略时默认 <code class="mono">${c.default_size}</code>。</p>
-  <p><b>质量档位 → 推理步数</b>：${Object.entries(c.quality_steps).map(([k, v]) => `${k}=${v}`).join('，')}；<b>令牌池</b>：单令牌每日 ${c.daily_limit || '不限'} 张，单令牌并发 ${c.token_concurrency}，失败换令牌重试 ${c.max_retries} 次。</p>
+  <p><b>质量档位 → 推理步数</b>：${qText}；<code class="mono">auto</code>/<code class="mono">standard</code> 按 <code class="mono">medium</code> 处理，可用 <code class="mono">num_inference_steps</code> 直接覆盖；<b>令牌池</b>：单令牌每日 ${c.daily_limit || '不限'} 张，单令牌并发 ${c.token_concurrency}，失败换令牌重试 ${c.max_retries} 次。</p>
 
   <h4>接口一览</h4>
   <div class="tbl"><table>
     <thead><tr><th>方法与路径</th><th>状态</th><th>说明</th></tr></thead>
     <tbody>
-      <tr><td class="mono">POST /v1/images/generations</td><td><span class="badge ok">支持</span></td><td>文生图（兼容 OpenAI gpt-image-2 / dall-e-3，支持 SSE 流式）</td></tr>
+      <tr><td class="mono">POST /v1/images/generations</td><td><span class="badge ok">支持</span></td><td>文生图（兼容 OpenAI Images API，支持 SSE 流式）</td></tr>
       <tr><td class="mono">GET /v1/models</td><td><span class="badge ok">支持</span></td><td>获取可用模型列表</td></tr>
       <tr><td class="mono">POST /v1/images/edits</td><td><span class="badge bad">不支持</span></td><td>不允许图片编辑，请求将直接返回 <code class="mono">400 unsupported_endpoint</code>（不消耗令牌）</td></tr>
     </tbody>
@@ -430,9 +437,9 @@ async function loadDocs() {
     <thead><tr><th>参数</th><th>类型</th><th>默认值</th><th>说明</th></tr></thead>
     <tbody>
       <tr><td class="mono">prompt</td><td>string</td><td>必填</td><td>画面描述提示词（支持中英文，最长 32000 字符）</td></tr>
-      <tr><td class="mono">model</td><td>string</td><td class="mono">gpt-image-2</td><td>模型名，默认映射至 <code class="mono">${esc(c.default_model)}</code></td></tr>
+      <tr><td class="mono">model</td><td>string</td><td class="mono">${esc(c.default_model)}</td><td>上游模型名，原样透传；如需 OpenAI 别名请在 <code class="mono">MODEL_MAP</code> 中配置</td></tr>
       <tr><td class="mono">size</td><td>string</td><td class="mono">${c.default_size}</td><td><code class="mono">auto</code> 或 <code class="mono">WxH</code>，最大 <b>${c.max_side}×${c.max_side}</b>。推荐：1024x1024 / 1536x1024 / 1024x1536 / 2048x2048 / 2048x1536 / 1536x2048 / 2048x1152 / 1152x2048</td></tr>
-      <tr><td class="mono">quality</td><td>string</td><td class="mono">medium</td><td><code class="mono">auto</code> / <code class="mono">low</code> / <code class="mono">medium</code> / <code class="mono">high</code> / <code class="mono">standard</code> / <code class="mono">hd</code></td></tr>
+      <tr><td class="mono">quality</td><td>string</td><td class="mono">medium</td><td><code class="mono">auto</code> / <code class="mono">low</code> / <code class="mono">medium</code> / <code class="mono">high</code> / <code class="mono">xhigh</code> / <code class="mono">max</code>（<code class="mono">standard</code>→medium，<code class="mono">hd</code>→high）</td></tr>
       <tr><td class="mono">n</td><td>int</td><td>1</td><td>并发生成张数，范围 1~10</td></tr>
       <tr><td class="mono">response_format</td><td>string</td><td class="mono">b64_json</td><td><code class="mono">b64_json</code>（Base64）或 <code class="mono">url</code>（本地临时直链）</td></tr>
       <tr><td class="mono">output_format</td><td>string</td><td class="mono">png</td><td><code class="mono">png</code> / <code class="mono">jpeg</code>（支持转码）；<code class="mono">webp</code> 保留上游原格式</td></tr>
@@ -447,7 +454,7 @@ async function loadDocs() {
   -H "Authorization: Bearer sk-xxx" \\
   -H "Content-Type: application/json" \\
   -d '{
-    "model": "gpt-image-2",
+    "model": "${c.default_model}",
     "prompt": "一只可爱的柴犬，水彩风格",
     "size": "2048x1536",
     "quality": "high",
@@ -460,7 +467,7 @@ async function loadDocs() {
 import base64
 
 client = OpenAI(base_url="${base}/v1", api_key="sk-xxx")
-img = client.images.generate(model="gpt-image-2", prompt="赛博朋克风格的城市夜景", size="1536x1024")
+img = client.images.generate(model="${c.default_model}", prompt="赛博朋克风格的城市夜景", size="1536x1024")
 open("out.png", "wb").write(base64.b64decode(img.data[0].b64_json))</pre>
 
   <h4>响应示例 &amp; 流式 SSE</h4>

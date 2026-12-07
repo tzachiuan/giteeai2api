@@ -38,8 +38,8 @@
 ## 核心特性
 
 - **OpenAI Images API 深度兼容（模拟 `gpt-image-2`）**
-  - `POST /v1/images/generations`：支持 `gpt-image-2`、`gpt-image-1.5`、`gpt-image-1`、`gpt-image-1-mini`、`dall-e-3`、`dall-e-2` 自动映射至 `z-image-turbo`（未命中映射的模型名原样透传给上游，支持 `MODEL_MAP` 自定义）。
-  - 支持 `n`（1~10 并发生成）、`size`（`auto` 或 `WxH`，最大 **`2048×2048`**，超出报错拦截，自动 16 对齐）、`quality`（`low`/`medium`/`high`/`auto`/`standard`/`hd` 映射推理步数）、`output_format`（`png`/`jpeg` 转码）、`output_compression`、`response_format`（`b64_json` / `url` 本地临时直链）、`stream=true`（OpenAI SSE 事件流）与 `usage` Token 估算。
+  - `POST /v1/images/generations`：模型名默认原样透传给 Gitee AI（省略时用 `DEFAULT_MODEL`，默认 `z-image-turbo`）；默认不做别名映射，如需兼容 `gpt-image-2` / `dall-e-3` 等 OpenAI 模型名，在 `MODEL_MAP` 中显式配置，如 `gpt-image-2=z-image-turbo`。
+  - 支持 `n`（1~10 并发生成）、`size`（`auto` 或 `WxH`，最大 **`2048×2048`**，超出报错拦截，自动 16 对齐）、`quality`（六档 `auto`/`low`/`medium`/`high`/`xhigh`/`max` → 推理步数 9/6/9/12/16/20）、`output_format`（`png`/`jpeg` 转码）、`output_compression`、`response_format`（`b64_json` / `url` 本地临时直链）、`stream=true`（OpenAI SSE 事件流）与 `usage` Token 估算。
   - 兼容扩展参数：`negative_prompt`、`num_inference_steps`、`guidance_scale`、`seed`。
   - `GET /v1/models`：返回可用模型列表，开箱接入各类 OpenAI 客户端与 SDK。
   - 仅支持文生图，`POST /v1/images/edits` 将直接返回 `400 unsupported_endpoint`（不消耗上游令牌）。
@@ -127,9 +127,9 @@ go build -trimpath -ldflags="-s -w" -o giteeai2api ./cmd/giteeai2api
 | 参数 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `prompt` | string | **必填** | 画面描述提示词，支持中英文，最长 32000 字符 |
-| `model` | string | `gpt-image-2` | 支持 `gpt-image-2` / `gpt-image-1.5` / `gpt-image-1` / `gpt-image-1-mini` / `dall-e-3` / `dall-e-2`（映射至 `z-image-turbo`），其它值原样透传 |
+| `model` | string | `z-image-turbo` | 上游模型名，原样透传；省略时取 `DEFAULT_MODEL`。默认无别名映射，如需 OpenAI 风格模型名请在 `MODEL_MAP` 配置 |
 | `size` | string | `1024x1024` | `auto` 或 `WxH`，最大 **`2048x2048`**。常用 2K 推荐：`2048x2048`、`2048x1536`、`1536x2048`、`2048x1360`、`1360x2048`、`2048x1152`、`1152x2048`；OpenAI 常用：`1024x1024`、`1536x1024`、`1024x1536` |
-| `quality` | string | `medium` | `auto` / `standard` → `medium`（9 步）；`low`（6 步）；`high` / `hd`（12 步） |
+| `quality` | string | `medium` | `auto`/`standard` → `medium`（9 步）；`low`（6 步）；`high`/`hd`（12 步）；`xhigh`（16 步）；`max`（20 步） |
 | `n` | int | `1` | 并发生成张数，范围 `1`~`10` |
 | `response_format` | string | `b64_json` | `b64_json`（Base64 编码）或 `url`（本服务临时图片直链，按 `IMAGE_TTL_HOURS` 过期清理） |
 | `output_format` | string | `png` | `png` 或 `jpeg`（支持自动转码）；`webp` 保留上游原格式 |
@@ -283,7 +283,7 @@ data: {"type":"image_generation.completed","b64_json":"...","size":"1024x1024","
 | `UPSTREAM_TIMEOUT_SEC` | `180` | 单次上游请求超时时间（秒） |
 | `DEFAULT_SIZE` | `1024x1024` | `size=auto` 或省略时的默认尺寸 |
 | `MAX_SIDE` | `2048` | 最大边长限制（宽高任一超过该值将返回 `400` 报错） |
-| `QUALITY_STEPS` | `low=6,medium=9,high=12` | 质量档位与推理步数映射 |
+| `QUALITY_STEPS` | `low=6,medium=9,high=12,xhigh=16,max=20` | 质量档位与推理步数映射 |
 | `DEFAULT_NEGATIVE_PROMPT` | *(空)* | 默认负面提示词 |
 | `PUBLIC_BASE_URL` | *(空)* | `response_format=url` 时的对外域名（留空则自动推断） |
 | `IMAGE_TTL_HOURS` | `24` | 临时缓存图片自动清理周期（小时） |
