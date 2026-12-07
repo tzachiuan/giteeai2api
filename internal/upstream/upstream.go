@@ -8,8 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net"
 	"net/http"
+	"net/textproto"
 	"strings"
 	"time"
 
@@ -215,4 +217,137 @@ func truncate(s string, n int) string {
 		return s[:n]
 	}
 	return s
+}
+
+// UploadFile 异步接口 multipart 上传的文件
+type UploadFile struct {
+	Field       string // multipart 字段名，如 image / mask
+	Filename    string
+	ContentType string
+	Data        []byte
+}
+
+// AsyncTask 异步任务信息
+type AsyncTask struct {
+	ID     string
+	Status string
+	Poll   string
+	Cancel string
+}
+
+// SubmitAsyncEdit 提交异步改图任务（POST /async/images/edits）
+func (u *Client) SubmitAsyncEdit(ctx context.Context, token string, fields map[string]string, files []UploadFile) (*AsyncTask, error) {
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	for k, v := range fields {
+		if strings.TrimSpace(v) == "" {
+			continue
+		}
+		if err := mw.WriteField(k, v); err != nil {
+			return nil, err
+		}
+	}
+	for _, f := range files {
+		field := f.Field
+		if field == "" {
+			field = "image"
+		}
+		name := f.Filename
+		if name == "" {
+			name = field
+		}
+		h := textproto.MIMEHeader{}
+		h.Set("Content-Disposition", fmt.Sprintf(`form-data; name="%s"; filename="%s"`, field, name))
+		ct := f.ContentType
+		if ct == "" {
+			ct = "application/octet-stream"
+		}
+		h.Set("Content-Type", ct)
+		pw, err := mw.CreatePart(h)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := pw.Write(f.Data); err != nil {
+			return nil, err
+		}
+	}
+	if err := mw.Close(); err != nil {
+		return nil, err
+	}
+
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, u.cfg.UpstreamBase+"/async/images/edits", &buf)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("X-Failover-Enabled", "true")
+	resp, err := u.hc.Do(req)
+	if err != nil {
+		return nil, netErr(ctx, err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil {
+		return nil, netErr(ctx, err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, classify(resp.StatusCode, raw)
+	}
+	var t struct {
+		TaskID string `json:"task_id"`
+		Status string `json:"status"`
+		URLs   struct {
+			Get    string `json:"get"`
+			Cancel string `json:"cancel"`
+		} `json:"urls"`
+	}
+	if err := json.Unmarshal(raw, &t); err != nil || t.TaskID == "" || t.URLs.Get == "" {
+		return nil, &Error{Status: 502, Msg: "invalid async task response: " + truncate(string(raw), 200), Out: pool.OutTransient}
+	}
+	return &AsyncTask{ID: t.TaskID, Status: t.Status, Poll: t.URLs.Get, Cancel: t.URLs.Cancel}, nil
+}
+
+// WaitAsyncImage 轮询异步任务，直到成功并返回结果图片 URL
+func (u *Client) WaitAsyncImage(ctx context.Context, token, pollURL string, interval time.Duration) (string, error) {
+	if interval <= 0 {
+		interval = 5 * time.Second
+	}
+	for {
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, pollURL, nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := u.hc.Do(req)
+		if err != nil {
+			return "", netErr(ctx, err)
+		}
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return "", classify(resp.StatusCode, raw)
+		}
+		var t struct {
+			Status string `json:"status"`
+			Output struct {
+				FileURL string `json:"file_url"`
+			} `json:"output"`
+			Error json.RawMessage `json:"error"`
+			Msg   string          `json:"message"`
+		}
+		_ = json.Unmarshal(raw, &t)
+		switch t.Status {
+		case "success":
+			if t.Output.FileURL == "" {
+				return "", &Error{Status: 502, Msg: "async task succeeded without file_url", Out: pool.OutTransient}
+			}
+			return t.Output.FileURL, nil
+		case "failure", "cancelled", "canceled":
+			msg := strings.TrimSpace(extractMsg(raw))
+			if msg == "" {
+				msg = "async task " + t.Status
+			}
+			return "", &Error{Status: 502, Msg: msg, Out: pool.OutTransient}
+		}
+		select {
+		case <-ctx.Done():
+			return "", netErr(ctx, ctx.Err())
+		case <-time.After(interval):
+		}
+	}
 }

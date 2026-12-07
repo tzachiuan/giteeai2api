@@ -376,6 +376,8 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		"version": s.build.Version, "commit": s.build.Commit, "build_time": s.build.BuildTime,
 		"upstream_base": c.UpstreamBase, "default_model": c.DefaultModel, "edit_model": c.EditModel,
 		"model_map": c.ModelMap, "daily_limit": c.DailyLimit, "token_concurrency": c.TokenConcurrency,
+		"async_edit_models": c.AsyncEditModels, "sync_edit_models": c.EditModels,
+		"async_poll_interval_sec": int(c.AsyncPollInterval.Seconds()), "async_task_timeout_sec": int(c.AsyncTaskTimeout.Seconds()),
 		"max_retries": c.MaxRetries, "queue_timeout_sec": int(c.QueueTimeout.Seconds()),
 		"upstream_timeout_sec": int(c.UpstreamTimeout.Seconds()), "max_side": c.MaxSide,
 		"default_size": c.DefaultSize, "quality_steps": c.QualitySteps,

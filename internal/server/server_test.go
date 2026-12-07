@@ -9,6 +9,7 @@ import (
 	"image/color"
 	"image/png"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -154,10 +155,12 @@ func TestEndToEnd(t *testing.T) {
 		t.Fatalf("generations failed: %v status=%d body=%s", err, r.StatusCode, b)
 	}
 	var genRes struct {
-		Data         []struct{ B64 string `json:"b64_json"` } `json:"data"`
-		OutputFormat string                                   `json:"output_format"`
-		Size         string                                   `json:"size"`
-		Quality      string                                   `json:"quality"`
+		Data []struct {
+			B64 string `json:"b64_json"`
+		} `json:"data"`
+		OutputFormat string `json:"output_format"`
+		Size         string `json:"size"`
+		Quality      string `json:"quality"`
 	}
 	json.NewDecoder(r.Body).Decode(&genRes)
 	r.Body.Close()
@@ -174,7 +177,9 @@ func TestEndToEnd(t *testing.T) {
 	urlReq.Header.Set("Authorization", "Bearer "+keyRes.Key)
 	r, _ = hc.Do(urlReq)
 	var urlRes struct {
-		Data []struct{ URL string `json:"url"` } `json:"data"`
+		Data []struct {
+			URL string `json:"url"`
+		} `json:"data"`
 	}
 	json.NewDecoder(r.Body).Decode(&urlRes)
 	r.Body.Close()
@@ -211,16 +216,17 @@ func TestEndToEnd(t *testing.T) {
 		t.Fatalf("unexpected oversized error body: %s", bigBody)
 	}
 
-	// /v1/images/edits 不允许编辑，直接返回 400 unsupported_endpoint 且不消耗令牌
+	// /v1/images/edits 需要 multipart/form-data，JSON 请求直接 400
 	editReq, _ := http.NewRequest("POST", srv.URL+"/v1/images/edits", strings.NewReader(`{}`))
 	editReq.Header.Set("Authorization", "Bearer "+keyRes.Key)
+	editReq.Header.Set("Content-Type", "application/json")
 	r, err = hc.Do(editReq)
 	if err != nil || r.StatusCode != 400 {
 		t.Fatalf("expected 400 for /v1/images/edits, got err=%v status=%v", err, r)
 	}
 	editBody, _ := io.ReadAll(r.Body)
 	r.Body.Close()
-	if !strings.Contains(string(editBody), "unsupported_endpoint") {
+	if !strings.Contains(string(editBody), "multipart/form-data") {
 		t.Fatalf("unexpected edits error body: %s", editBody)
 	}
 
@@ -262,5 +268,108 @@ func TestStoreMigrationAndGracefulClose(t *testing.T) {
 	var cnt int
 	if err := s2.R.QueryRow(`SELECT COUNT(*) FROM logs`).Scan(&cnt); err != nil || cnt != 20 {
 		t.Fatalf("expected 20 persisted logs after Close, got %d (err=%v)", cnt, err)
+	}
+}
+
+func TestImageEditsAsync(t *testing.T) {
+	samplePNG := makePNG(24, 16)
+	var gotModel, gotPrompt string
+	var gotImages int
+	up := func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/v1/async/images/edits":
+			_ = r.ParseMultipartForm(10 << 20)
+			gotModel = r.FormValue("model")
+			gotPrompt = r.FormValue("prompt")
+			gotImages = len(r.MultipartForm.File["image"])
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(map[string]any{
+				"task_id": "task-1", "status": "waiting",
+				"urls": map[string]string{"get": "http://" + r.Host + "/v1/task/task-1"},
+			})
+		case r.URL.Path == "/v1/task/task-1":
+			json.NewEncoder(w).Encode(map[string]any{
+				"status": "success",
+				"output": map[string]string{"file_url": "http://" + r.Host + "/files/task-1.png"},
+			})
+		case r.URL.Path == "/files/task-1.png":
+			w.Header().Set("Content-Type", "image/png")
+			w.Write(samplePNG)
+		default:
+			w.WriteHeader(401)
+		}
+	}
+	srv, cleanup := newTestServer(t, up)
+	defer cleanup()
+	hc := srv.Client()
+
+	resp, err := hc.Post(srv.URL+"/admin/api/login", "application/json", strings.NewReader(`{"password":"secret"}`))
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("login failed: %v", err)
+	}
+	cookies := resp.Cookies()
+	resp.Body.Close()
+	adminReq := func(method, path, body string) *http.Response {
+		req, _ := http.NewRequest(method, srv.URL+path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		r, err := hc.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, path, err)
+		}
+		return r
+	}
+	r := adminReq("POST", "/admin/api/tokens", `{"tokens":"good-tok","name":"edit"}`)
+	var addRes struct{ Added int }
+	json.NewDecoder(r.Body).Decode(&addRes)
+	r.Body.Close()
+	if addRes.Added != 1 {
+		t.Fatalf("expected 1 token added, got %d", addRes.Added)
+	}
+	r = adminReq("POST", "/admin/api/keys", `{"name":"edit-client"}`)
+	var keyRes auth.APIKey
+	json.NewDecoder(r.Body).Decode(&keyRes)
+	r.Body.Close()
+
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	_ = mw.WriteField("prompt", "把背景换成蓝色")
+	_ = mw.WriteField("size", "512x512")
+	part, _ := mw.CreateFormFile("image", "in.png")
+	_, _ = part.Write(samplePNG)
+	_ = mw.Close()
+
+	req, _ := http.NewRequest("POST", srv.URL+"/v1/images/edits", &buf)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.Header.Set("Authorization", "Bearer "+keyRes.Key)
+	res, err := hc.Do(req)
+	if err != nil {
+		t.Fatalf("edits request failed: %v", err)
+	}
+	body, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	if res.StatusCode != 200 {
+		t.Fatalf("expected 200 for async edits, got %d: %s", res.StatusCode, body)
+	}
+	var payload struct {
+		Data []struct {
+			B64 string `json:"b64_json"`
+		} `json:"data"`
+		Quality string `json:"quality"`
+		Size    string `json:"size"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil || len(payload.Data) == 0 || payload.Data[0].B64 == "" {
+		t.Fatalf("unexpected edits response: %s", body)
+	}
+	if gotModel != "Qwen-Image-Edit-2511" {
+		t.Fatalf("unexpected model forwarded upstream: %q", gotModel)
+	}
+	if gotPrompt != "把背景换成蓝色" || gotImages != 1 {
+		t.Fatalf("unexpected forwarded form: prompt=%q images=%d", gotPrompt, gotImages)
+	}
+	if payload.Size != "512x512" {
+		t.Fatalf("expected size echo 512x512, got %q", payload.Size)
 	}
 }

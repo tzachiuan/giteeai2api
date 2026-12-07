@@ -416,9 +416,11 @@ async function loadDocs() {
   const mapText = mapEntries.length ? mapEntries.map(([k, v]) => `<code class="mono">${esc(k)}</code> → ${esc(v)}`).join('，') : '无（未配置映射，模型名原样透传给 Gitee AI，可直接在 <code class="mono">MODEL_MAP</code> 中配置别名）';
   const qLabel = {auto: '自动', low: '低', medium: '中', high: '高', xhigh: '极高', max: '最高'};
   const qText = Object.entries(c.quality_steps).sort((a, b) => a[1] - b[1]).map(([k, v]) => `${qLabel[k] ? qLabel[k] + ' ' : ''}<code class="mono">${esc(k)}</code>=${v} 步`).join('，');
+  const editText = (c.async_edit_models || []).map((m) => `<code class="mono">${esc(m)}</code>`).join('，') || '未启用';
   $('#docBody').innerHTML = `
   <p><b>Base URL</b>：<code class="mono">${base}/v1</code>　<b>鉴权</b>：<code class="mono">Authorization: Bearer sk-xxx</code>（或 <code class="mono">x-api-key: sk-xxx</code>，在「API 密钥」创建）</p>
   <p><b>模型映射</b>：${mapText}。</p>
+  <p><b>改图模型</b>（仅 <code class="mono">/v1/images/edits</code>）：${editText}；文生图模型不能用于改图，未启用的模型会被直接拒绝（<code class="mono">400 model_not_supported</code>）。</p>
   <p><b>尺寸限制</b>：最大支持 <b>${c.max_side}×${c.max_side}</b>（单边最小 256，超出 ${c.max_side}×${c.max_side} 直接返回 <code class="mono">400 invalid_value</code>，宽高自动 16 对齐，宽高比 ≤ 3:1）；<code class="mono">size=auto</code> 或省略时默认 <code class="mono">${c.default_size}</code>。</p>
   <p><b>质量档位 → 推理步数</b>：${qText}；<code class="mono">auto</code>/<code class="mono">standard</code> 按 <code class="mono">medium</code> 处理，可用 <code class="mono">num_inference_steps</code> 直接覆盖；<b>令牌池</b>：单令牌每日 ${c.daily_limit || '不限'} 张，单令牌并发 ${c.token_concurrency}，失败换令牌重试 ${c.max_retries} 次。</p>
 
@@ -428,7 +430,7 @@ async function loadDocs() {
     <tbody>
       <tr><td class="mono">POST /v1/images/generations</td><td><span class="badge ok">支持</span></td><td>文生图（兼容 OpenAI Images API，支持 SSE 流式）</td></tr>
       <tr><td class="mono">GET /v1/models</td><td><span class="badge ok">支持</span></td><td>获取可用模型列表</td></tr>
-      <tr><td class="mono">POST /v1/images/edits</td><td><span class="badge bad">不支持</span></td><td>不允许图片编辑，请求将直接返回 <code class="mono">400 unsupported_endpoint</code>（不消耗令牌）</td></tr>
+      <tr><td class="mono">POST /v1/images/edits</td><td><span class="badge ok">支持</span></td><td>图像编辑（multipart/form-data，走上游异步任务接口；仅限改图模型）</td></tr>
     </tbody>
   </table></div>
 
@@ -449,6 +451,22 @@ async function loadDocs() {
     </tbody>
   </table></div>
 
+  <h4>图像编辑（POST /v1/images/edits，multipart/form-data）</h4>
+  <div class="tbl"><table>
+    <thead><tr><th>字段</th><th>类型</th><th>说明</th></tr></thead>
+    <tbody>
+      <tr><td class="mono">image</td><td>file</td><td><b>必填</b>，可重复传 1~16 张；单张 &lt; 50MB</td></tr>
+      <tr><td class="mono">prompt</td><td>string</td><td><b>必填</b>，编辑指令</td></tr>
+      <tr><td class="mono">model</td><td>string</td><td>改图模型，缺省为 <code class="mono">${esc(c.edit_model)}</code></td></tr>
+      <tr><td class="mono">mask</td><td>file</td><td>可选，&lt; 4MB，用于局部重绘（是否生效取决于上游模型）</td></tr>
+      <tr><td class="mono">size</td><td>string</td><td>可选，<code class="mono">auto</code> 或 <code class="mono">WxH</code>；省略时按生成结果回填</td></tr>
+      <tr><td class="mono">n</td><td>int</td><td>1~10（逐张调用上游异步任务）</td></tr>
+      <tr><td class="mono">quality</td><td>string</td><td>六档 <code class="mono">auto/low/medium/high/xhigh/max</code>，映射推理步数</td></tr>
+      <tr><td class="mono">response_format / output_format</td><td>string</td><td>与文生图一致（<code class="mono">b64_json</code> / <code class="mono">url</code>，<code class="mono">png</code>/<code class="mono">jpeg</code>/<code class="mono">webp</code>）</td></tr>
+    </tbody>
+  </table></div>
+  <p>说明：上游把改图能力放在异步任务接口（提交 → 轮询 → 取回图片），单次通常 20~40 秒；<code class="mono">background=transparent</code> 与 <code class="mono">stream=true</code> 暂不支持。</p>
+
   <h4>cURL 调用示例</h4>
 <pre>curl ${base}/v1/images/generations \\
   -H "Authorization: Bearer sk-xxx" \\
@@ -461,6 +479,13 @@ async function loadDocs() {
     "n": 1,
     "output_format": "png"
   }'</pre>
+
+  <h4>cURL 调用示例（图像编辑）</h4>
+<pre>curl ${base}/v1/images/edits \\
+  -H "Authorization: Bearer sk-xxx" \\
+  -F "model=${c.edit_model}" \\
+  -F "prompt=把背景换成蓝色渐变" \\
+  -F "image=@input.png;type=image/png"</pre>
 
   <h4>Python（OpenAI SDK）</h4>
 <pre>from openai import OpenAI

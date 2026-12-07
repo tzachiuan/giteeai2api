@@ -42,7 +42,7 @@
   - 支持 `n`（1~10 并发生成）、`size`（`auto` 或 `WxH`，最大 **`2048×2048`**，超出报错拦截，自动 16 对齐）、`quality`（六档 `auto`/`low`/`medium`/`high`/`xhigh`/`max` → 推理步数 9/6/9/12/16/20）、`output_format`（`png`/`jpeg` 转码）、`output_compression`、`response_format`（`b64_json` / `url` 本地临时直链）、`stream=true`（OpenAI SSE 事件流）与 `usage` Token 估算。
   - 兼容扩展参数：`negative_prompt`、`num_inference_steps`、`guidance_scale`、`seed`。
   - `GET /v1/models`：返回可用模型列表，开箱接入各类 OpenAI 客户端与 SDK。
-  - 仅支持文生图，`POST /v1/images/edits` 将直接返回 `400 unsupported_endpoint`（不消耗上游令牌）。
+  - 支持图像编辑 `POST /v1/images/edits`（multipart）：把上游异步任务接口（提交 → 轮询 → 取回图片）封装成同步 OpenAI 响应；仅对 `ASYNC_EDIT_MODELS` 中启用的改图模型开放，文生图模型与改图模型互不通用，调用不匹配的模型会直接返回 `400 model_not_supported` / `model_capability_mismatch`（不消耗上游令牌）。
 - **高并发令牌池与智能故障转移**
   - 最小在途数优先 + 轮询调度，支持单令牌并发上限与排队超时控制。
   - 每日额度统计（默认 100 张/天，北京时间 0 点自动清零并恢复 `exhausted` 状态令牌）。
@@ -119,7 +119,7 @@ go build -trimpath -ldflags="-s -w" -o giteeai2api ./cmd/giteeai2api
 | --- | --- | --- |
 | `POST /v1/images/generations` | 支持 | 文生图（兼容 OpenAI `gpt-image-2` / `dall-e-3` 规范，支持 SSE 流式） |
 | `GET /v1/models` | 支持 | 返回可用模型列表 |
-| `POST /v1/images/edits` | **不支持** | 不允许图片编辑；已鉴权请求直接返回 `400`（`code: "unsupported_endpoint"`），不请求上游、不消耗令牌 |
+| `POST /v1/images/edits` | 支持 | 图像编辑（`multipart/form-data`）：`image`（1~16 张）+ `prompt` + 可选 `mask`/`size`/`n`/`quality`；仅限 `ASYNC_EDIT_MODELS` 中的模型 |
 | `GET /healthz` | 支持 | 健康检查，返回 `{"status":"ok","version":"...","commit":"..."}` |
 
 ### 文生图参数说明（`POST /v1/images/generations`）
@@ -242,10 +242,10 @@ data: {"type":"image_generation.completed","b64_json":"...","size":"1024x1024","
 ```json
 {
   "error": {
-    "message": "Image editing (/v1/images/edits) is not supported by this server. Only text-to-image generation (/v1/images/generations) is available.",
+    "message": "Model \"z-image-turbo\" is not enabled for image edits. Enabled models: Qwen-Image-Edit-2511",
     "type": "invalid_request_error",
     "param": null,
-    "code": "unsupported_endpoint"
+    "code": "model_not_supported"
   }
 }
 ```
@@ -253,7 +253,7 @@ data: {"type":"image_generation.completed","b64_json":"...","size":"1024x1024","
 | HTTP 状态 | `error.code` | 说明 |
 | --- | --- | --- |
 | `400` | `invalid_json` / `invalid_value` | 请求体格式错误或参数超出范围（如 `n` 不在 1~10、宽高比超 3:1） |
-| `400` | `unsupported_endpoint` | 调用了不支持的 `/v1/images/edits` |
+| `400` | `model_not_supported` / `model_capability_mismatch` | 模型不在对应端点能力范围内（文生图模型不能改图，反之亦然） |
 | `401` | `invalid_api_key` | 客户端 API Key 缺失、错误或已禁用 |
 | `429` | `rate_limit_exceeded` | 令牌池全忙且排队超时（`QUEUE_TIMEOUT_SEC`） |
 | `502` | `upstream_error` | 上游调用重试后仍然失败 |
@@ -274,7 +274,10 @@ data: {"type":"image_generation.completed","b64_json":"...","size":"1024x1024","
 | `API_KEYS` | *(空)* | 静态客户端密钥，逗号分隔（也可在后台动态管理） |
 | `UPSTREAM_BASE` | `https://ai.gitee.com/v1` | Gitee AI 上游 API 地址 |
 | `DEFAULT_MODEL` | `z-image-turbo` | 文生图默认上游模型 |
-| `EDIT_MODEL` | `Qwen-Image-Edit` | 改图默认上游模型 |
+| `EDIT_MODEL` | `Qwen-Image-Edit-2511` | 改图默认模型，必须出现在 `ASYNC_EDIT_MODELS` 中 |
+| `ASYNC_EDIT_MODELS` | `Qwen-Image-Edit-2511` | 允许调用 `/v1/images/edits` 的改图模型（走上游异步任务接口），逗号分隔；未列出的模型直接 400 |
+| `ASYNC_POLL_INTERVAL_SEC` | `5` | 异步任务轮询间隔（秒） |
+| `ASYNC_TASK_TIMEOUT_SEC` | `300` | 单个异步改图任务的最长等待时间（秒） |
 | `MODEL_MAP` | *(空)* | 自定义模型映射，逗号分隔，如 `my-img=z-image-turbo` |
 | `TOKEN_DAILY_LIMIT` | `100` | 单令牌每日默认额度（`0` 为不限） |
 | `TOKEN_CONCURRENCY` | `2` | 单令牌最大并发请求数 |
@@ -293,9 +296,9 @@ data: {"type":"image_generation.completed","b64_json":"...","size":"1024x1024","
 
 ## 兼容边界说明
 
-- **图片编辑（`/v1/images/edits`）**：不支持图片编辑，请求该端点将直接返回 `400`（`code: "unsupported_endpoint"`），不消耗上游令牌。
+- **图像编辑（`/v1/images/edits`）**：通过上游异步任务接口实现（提交任务 → 轮询 → 下载 `file_url`），单次通常 20~40 秒；仅支持 `ASYNC_EDIT_MODELS` 中配置的改图模型，`n>1` 会逐张提交，`stream` 与 `background=transparent` 暂不支持。
 - **最大分辨率**：受上游限制最大支持 `2048×2048`，超出时直接返回 `400 invalid_value`（不消耗令牌）。
-- **透明背景**：上游模型不支持透明通道，`background=transparent` 将回退为 `opaque` 并在响应中如实返回。
+- **透明背景**：文生图侧上游不支持透明通道，`background=transparent` 会回退为 `opaque` 并在响应中如实返回；改图端点则直接返回 `400`（`'background': 'transparent' is not supported`）。
 - **WebP 编码**：`output_format=png` / `jpeg` 支持自动转码与压缩；`webp` 暂不重新编码，会保留上游原格式并在响应 `output_format` 中如实标明。
 
 ---

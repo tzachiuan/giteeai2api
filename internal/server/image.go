@@ -62,3 +62,11 @@ func extOf(format string) string {
 	}
 	return format
 }
+
+func imageSize(b []byte) (int, int, bool) {
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(b))
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+		return 0, 0, false
+	}
+	return cfg.Width, cfg.Height, true
+}

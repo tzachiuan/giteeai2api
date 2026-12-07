@@ -106,15 +106,8 @@ func (s *Server) normalize(r *ImageReq) error {
 	if r.N < 1 || r.N > 10 {
 		return errors.New("'n' must be between 1 and 10")
 	}
-	switch q := strings.ToLower(strings.TrimSpace(r.Quality)); q {
-	case "", "auto", "standard":
-		r.Quality = "medium"
-	case "hd":
-		r.Quality = "high"
-	case "low", "medium", "high", "xhigh", "max":
-		r.Quality = q
-	default:
-		return fmt.Errorf("invalid 'quality': %q", r.Quality)
+	if err := s.normalizeQuality(r); err != nil {
+		return err
 	}
 	if r.ResponseFormat == "" {
 		r.ResponseFormat = "b64_json"
@@ -143,6 +136,20 @@ func (s *Server) normalize(r *ImageReq) error {
 	var err error
 	r.width, r.height, err = s.parseSize(r.Size)
 	return err
+}
+
+func (s *Server) normalizeQuality(r *ImageReq) error {
+	switch q := strings.ToLower(strings.TrimSpace(r.Quality)); q {
+	case "", "auto", "standard":
+		r.Quality = "medium"
+	case "hd":
+		r.Quality = "high"
+	case "low", "medium", "high", "xhigh", "max":
+		r.Quality = q
+	default:
+		return fmt.Errorf("invalid 'quality': %q", r.Quality)
+	}
+	return nil
 }
 
 func (s *Server) parseSize(raw string) (int, int, error) {
@@ -413,6 +420,11 @@ func (s *Server) handleGenerations(w http.ResponseWriter, hr *http.Request) {
 		writeErr(w, 400, "invalid_request_error", "invalid_value", err.Error())
 		return
 	}
+	if s.cfg.IsEditModel(r.Model) {
+		writeErr(w, 400, "invalid_request_error", "model_capability_mismatch",
+			fmt.Sprintf("Model %q only supports image edits, please use POST /v1/images/edits.", r.Model))
+		return
+	}
 	upModel := s.upstreamModel(r.Model, false)
 	body := upstream.GenParams{Model: upModel, Prompt: r.Prompt, Negative: r.NegativePrompt, Width: r.width, Height: r.height,
 		Steps: r.Steps, Guidance: r.GuidanceScale, Seed: r.Seed}.Body()
@@ -428,12 +440,194 @@ func (s *Server) handleGenerations(w http.ResponseWriter, hr *http.Request) {
 }
 
 func (s *Server) handleEdits(w http.ResponseWriter, hr *http.Request) {
-	if _, ok := s.keys.Auth(hr); !ok {
+	keyID, ok := s.keys.Auth(hr)
+	if !ok {
 		writeErr(w, 401, "invalid_request_error", "invalid_api_key", "Incorrect API key provided.")
 		return
 	}
-	writeErr(w, 400, "invalid_request_error", "unsupported_endpoint",
-		"Image editing (/v1/images/edits) is not supported by this server. Only text-to-image generation (/v1/images/generations) is available.")
+	if !strings.HasPrefix(strings.ToLower(hr.Header.Get("Content-Type")), "multipart/form-data") {
+		writeErr(w, 400, "invalid_request_error", "invalid_request", "Image edits require multipart/form-data.")
+		return
+	}
+	if err := hr.ParseMultipartForm(64 << 20); err != nil {
+		writeErr(w, 400, "invalid_request_error", "invalid_request", "Cannot parse multipart form: "+err.Error())
+		return
+	}
+	defer hr.MultipartForm.RemoveAll()
+	field := func(k string) string {
+		if vs := hr.MultipartForm.Value[k]; len(vs) > 0 {
+			return strings.TrimSpace(vs[0])
+		}
+		return ""
+	}
+
+	var r ImageReq
+	r.Prompt = field("prompt")
+	r.Model = field("model")
+	r.Size = field("size")
+	r.Quality = field("quality")
+	r.ResponseFormat = field("response_format")
+	r.OutputFormat = field("output_format")
+	r.Background = field("background")
+	r.User = field("user")
+	r.NegativePrompt = field("negative_prompt")
+	if v := field("n"); v != "" {
+		r.N, _ = strconv.Atoi(v)
+	}
+	if v := field("num_inference_steps"); v != "" {
+		r.Steps, _ = strconv.Atoi(v)
+	}
+	if field("stream") == "true" {
+		writeErr(w, 400, "invalid_request_error", "unsupported_parameter", "'stream' is not supported for /v1/images/edits yet")
+		return
+	}
+
+	if r.Model == "" {
+		r.Model = s.cfg.EditModel
+	}
+	if !s.cfg.IsAsyncEditModel(r.Model) {
+		writeErr(w, 400, "invalid_request_error", "model_not_supported",
+			fmt.Sprintf("Model %q is not enabled for image edits. Enabled models: %s", r.Model, strings.Join(s.cfg.AsyncEditModels, ", ")))
+		return
+	}
+	if r.Prompt == "" {
+		writeErr(w, 400, "invalid_request_error", "invalid_value", "'prompt' is required")
+		return
+	}
+	if len([]rune(r.Prompt)) > 32000 {
+		writeErr(w, 400, "invalid_request_error", "invalid_value", "'prompt' is too long, maximum is 32000 characters")
+		return
+	}
+	if r.N == 0 {
+		r.N = 1
+	}
+	if r.N < 1 || r.N > 10 {
+		writeErr(w, 400, "invalid_request_error", "invalid_value", "'n' must be between 1 and 10")
+		return
+	}
+	if err := s.normalizeQuality(&r); err != nil {
+		writeErr(w, 400, "invalid_request_error", "invalid_value", err.Error())
+		return
+	}
+	if r.ResponseFormat == "" {
+		r.ResponseFormat = "b64_json"
+	}
+	if r.ResponseFormat != "b64_json" && r.ResponseFormat != "url" {
+		writeErr(w, 400, "invalid_request_error", "invalid_value", fmt.Sprintf("invalid 'response_format': %q", r.ResponseFormat))
+		return
+	}
+	switch r.OutputFormat {
+	case "":
+		r.OutputFormat = "png"
+	case "jpg":
+		r.OutputFormat = "jpeg"
+	case "png", "jpeg", "webp":
+	default:
+		writeErr(w, 400, "invalid_request_error", "invalid_value", fmt.Sprintf("invalid 'output_format': %q", r.OutputFormat))
+		return
+	}
+	if r.Background == "transparent" {
+		writeErr(w, 400, "invalid_request_error", "invalid_value", "'background': 'transparent' is not supported by the configured edit model")
+		return
+	}
+	if r.Background == "" || r.Background == "auto" {
+		r.Background = "opaque"
+	}
+	if r.Steps <= 0 {
+		r.Steps = s.cfg.QualitySteps[r.Quality]
+	}
+	if r.Size != "" {
+		ew, eh, e := s.parseSize(r.Size)
+		if e != nil {
+			writeErr(w, 400, "invalid_request_error", "invalid_value", e.Error())
+			return
+		}
+		r.width, r.height = ew, eh
+	}
+
+	files := hr.MultipartForm.File["image"]
+	if len(files) == 0 {
+		files = hr.MultipartForm.File["image[]"]
+	}
+	if len(files) == 0 {
+		writeErr(w, 400, "invalid_request_error", "invalid_value", "'image' is required")
+		return
+	}
+	if len(files) > 16 {
+		writeErr(w, 400, "invalid_request_error", "invalid_value", "at most 16 input images are supported")
+		return
+	}
+	var upFiles []upstream.UploadFile
+	for _, fh := range files {
+		if fh.Size > 50<<20 {
+			writeErr(w, 400, "invalid_request_error", "invalid_value", "each input image must be smaller than 50MB")
+			return
+		}
+		f, fe := fh.Open()
+		if fe != nil {
+			writeErr(w, 400, "invalid_request_error", "invalid_request", "cannot read uploaded image: "+fe.Error())
+			return
+		}
+		data, re := io.ReadAll(io.LimitReader(f, 50<<20))
+		f.Close()
+		if re != nil {
+			writeErr(w, 400, "invalid_request_error", "invalid_request", "cannot read uploaded image: "+re.Error())
+			return
+		}
+		upFiles = append(upFiles, upstream.UploadFile{Field: "image", Filename: fh.Filename, ContentType: fh.Header.Get("Content-Type"), Data: data})
+	}
+	if masks := hr.MultipartForm.File["mask"]; len(masks) > 0 {
+		fh := masks[0]
+		if fh.Size > 4<<20 {
+			writeErr(w, 400, "invalid_request_error", "invalid_value", "'mask' must be smaller than 4MB")
+			return
+		}
+		if f, fe := fh.Open(); fe == nil {
+			if data, re := io.ReadAll(io.LimitReader(f, 4<<20)); re == nil {
+				upFiles = append(upFiles, upstream.UploadFile{Field: "mask", Filename: fh.Filename, ContentType: fh.Header.Get("Content-Type"), Data: data})
+			}
+			f.Close()
+		}
+	}
+
+	fields := map[string]string{"model": r.Model, "prompt": r.Prompt}
+	if r.Size != "" {
+		fields["size"] = fmt.Sprintf("%dx%d", r.width, r.height)
+	}
+	if r.Steps > 0 {
+		fields["num_inference_steps"] = strconv.Itoa(r.Steps)
+	}
+	if r.NegativePrompt != "" {
+		fields["negative_prompt"] = r.NegativePrompt
+	}
+
+	call := func(ctx context.Context, token string) ([]byte, error) {
+		tctx, cancel := context.WithTimeout(ctx, s.cfg.AsyncTaskTimeout)
+		defer cancel()
+		task, te := s.up.SubmitAsyncEdit(tctx, token, fields, upFiles)
+		if te != nil {
+			return nil, te
+		}
+		fileURL, we := s.up.WaitAsyncImage(tctx, token, task.Poll, s.cfg.AsyncPollInterval)
+		if we != nil {
+			return nil, we
+		}
+		return s.up.Download(tctx, fileURL)
+	}
+	meta := logMeta{keyID: keyID, endpoint: "edits", model: r.Model, upstream: "async/images/edits", size: r.Size}
+
+	results := s.runJobs(hr.Context(), &r, meta, call, nil)
+	if r.width == 0 {
+		for _, rs := range results {
+			if rs.err == nil {
+				if ew, eh, ok := imageSize(rs.data); ok {
+					r.width, r.height = ew, eh
+				}
+				break
+			}
+		}
+	}
+	s.respond(w, hr, &r, results, len(files))
 }
 
 func (s *Server) handleModels(w http.ResponseWriter, hr *http.Request) {
@@ -443,8 +637,11 @@ func (s *Server) handleModels(w http.ResponseWriter, hr *http.Request) {
 	}
 	var data []map[string]any
 	for id := range s.cfg.ModelMap {
-		data = append(data, map[string]any{"id": id, "object": "model", "created": 1700000000, "owned_by": "openai"})
+		data = append(data, map[string]any{"id": id, "object": "model", "created": 1700000000, "owned_by": "openai", "capabilities": []string{"generation"}})
 	}
-	data = append(data, map[string]any{"id": s.cfg.DefaultModel, "object": "model", "created": 1700000000, "owned_by": "gitee-ai"})
+	data = append(data, map[string]any{"id": s.cfg.DefaultModel, "object": "model", "created": 1700000000, "owned_by": "gitee-ai", "capabilities": []string{"generation"}})
+	for _, id := range s.cfg.AsyncEditModels {
+		data = append(data, map[string]any{"id": id, "object": "model", "created": 1700000000, "owned_by": "gitee-ai", "capabilities": []string{"edits"}})
+	}
 	writeJSON(w, 200, map[string]any{"object": "list", "data": data})
 }
