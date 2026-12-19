@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -28,6 +29,13 @@ var (
 
 func main() {
 	cfg := config.Load()
+	if err := cfg.Validate(); err != nil {
+		log.Fatal("invalid configuration: ", err)
+	}
+	requestCtx, cancelRequests := context.WithCancel(context.Background())
+	defer cancelRequests()
+	maintenanceCtx, cancelMaintenance := context.WithCancel(context.Background())
+	defer cancelMaintenance()
 	if err := os.MkdirAll(filepath.Join(cfg.DataDir, "images"), 0o755); err != nil {
 		log.Fatal(err)
 	}
@@ -40,10 +48,11 @@ func main() {
 		Commit:    Commit,
 		BuildTime: BuildTime,
 	})
-	app.StartJanitor()
+	app.StartJanitorContext(maintenanceCtx)
 
 	srv := &http.Server{
 		Addr:              cfg.Addr,
+		BaseContext:       func(net.Listener) context.Context { return requestCtx },
 		Handler:           app.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
@@ -61,8 +70,21 @@ func main() {
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 	<-sig
+	app.StopAdmission()
+	cancelMaintenance()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	_ = srv.Shutdown(ctx)
-	st.Close()
+	if err := srv.Shutdown(ctx); err != nil {
+		log.Printf("graceful shutdown timed out: %v; canceling active requests", err)
+		cancelRequests()
+		_ = srv.Close()
+	}
+	// Stop all request contexts before waiting for final token/log writes.
+	cancelRequests()
+	if err := app.Wait(context.Background()); err != nil {
+		log.Printf("wait for handlers: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		log.Printf("store close: %v", err)
+	}
 }

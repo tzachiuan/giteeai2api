@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
@@ -46,28 +45,53 @@ func (s *Server) admin(h http.HandlerFunc) http.HandlerFunc {
 			writeErr(w, 401, "authentication_error", "unauthorized", "请先登录")
 			return
 		}
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			limit := adminJSONLimit
+			if r.URL.Path == "/admin/api/tokens/batch" || r.URL.Path == "/admin/api/tokens" {
+				limit = tokenBatchJSONLimit
+			}
+			if !s.prepareAdminWrite(w, r, limit) {
+				return
+			}
+		}
 		h(w, r)
 	}
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	if !s.allowAdminOrigin(w, r) {
+		return
+	}
+	finish, allowed := s.loginSecurity.begin(loginClientIP(r), time.Now())
+	if !allowed {
+		w.Header().Set("Retry-After", "300")
+		writeErr(w, 429, "rate_limit_error", "login_limited", "登录尝试过多，请稍后重试")
+		return
+	}
+	success := false
+	defer func() { finish(success) }()
 	var in struct {
 		Password string `json:"password"`
 	}
-	json.NewDecoder(r.Body).Decode(&in)
+	if !decodeAdminJSON(w, r, loginJSONLimit, &in) {
+		return
+	}
 	if subtle.ConstantTimeCompare([]byte(in.Password), []byte(s.cfg.AdminPassword)) != 1 {
-		time.Sleep(500 * time.Millisecond)
 		writeErr(w, 401, "authentication_error", "wrong_password", "密码错误")
 		return
 	}
+	success = true
 	exp := strconv.FormatInt(time.Now().Add(7*24*time.Hour).Unix(), 10)
 	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: exp + "." + s.sign(exp), Path: "/",
-		HttpOnly: true, SameSite: http.SameSiteLaxMode, MaxAge: 7 * 24 * 3600})
+		HttpOnly: true, Secure: s.secureAdminCookie(r), SameSite: http.SameSiteLaxMode, MaxAge: 7 * 24 * 3600})
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
-	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: "", Path: "/", MaxAge: -1})
+	if !s.prepareAdminWrite(w, r, adminJSONLimit) {
+		return
+	}
+	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: "", Path: "/", MaxAge: -1, HttpOnly: true, Secure: s.secureAdminCookie(r), SameSite: http.SameSiteLaxMode})
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
@@ -80,19 +104,35 @@ func (s *Server) handleTokenList(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"data": s.pool.List(), "summary": s.pool.Summary()})
 }
 
+func adminMutationResult(w http.ResponseWriter, found bool, err error, kind string) bool {
+	if err != nil {
+		writeErr(w, 500, "server_error", "persistence_error", "管理变更持久化失败")
+		return false
+	}
+	if !found {
+		writeErr(w, 404, "invalid_request_error", "not_found", kind+" not found")
+		return false
+	}
+	return true
+}
+
 func (s *Server) handleTokenAdd(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Tokens     string `json:"tokens"`
 		Name       string `json:"name"`
 		DailyLimit int    `json:"daily_limit"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-		writeErr(w, 400, "invalid_request_error", "", err.Error())
+	if !decodeAdminJSON(w, r, tokenBatchJSONLimit, &in) {
 		return
 	}
-	n, err := s.pool.Add(strings.Fields(strings.NewReplacer(",", " ", ";", " ").Replace(in.Tokens)), in.Name, in.DailyLimit)
+	values := strings.Fields(strings.NewReplacer(",", " ", ";", " ").Replace(in.Tokens))
+	if len(values) == 0 || in.DailyLimit < 0 {
+		writeErr(w, 400, "invalid_request_error", "invalid_payload", "tokens不能为空，daily_limit不得为负数")
+		return
+	}
+	n, err := s.pool.Add(values, in.Name, in.DailyLimit)
 	if err != nil {
-		writeErr(w, 500, "server_error", "", err.Error())
+		writeErr(w, 500, "server_error", "persistence_error", "管理变更持久化失败")
 		return
 	}
 	writeJSON(w, 200, map[string]any{"added": n})
@@ -100,12 +140,15 @@ func (s *Server) handleTokenAdd(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleTokenPatch(w http.ResponseWriter, r *http.Request) {
 	var p pool.Patch
-	if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
-		writeErr(w, 400, "invalid_request_error", "", err.Error())
+	if !decodeAdminJSON(w, r, adminJSONLimit, &p) {
 		return
 	}
-	if !s.pool.Update(pathID(r), p) {
-		writeErr(w, 404, "invalid_request_error", "", "token not found")
+	if pathID(r) <= 0 || (p.Name == nil && p.Enabled == nil && p.DailyLimit == nil && p.Status == nil && !p.ResetUsage) || (p.DailyLimit != nil && *p.DailyLimit < 0) || (p.Status != nil && *p.Status != pool.StatusActive && *p.Status != pool.StatusInvalid && *p.Status != pool.StatusExhausted) {
+		writeErr(w, 400, "invalid_request_error", "invalid_payload", "无效的token变更")
+		return
+	}
+	found, err := s.pool.UpdateChecked(pathID(r), p)
+	if !adminMutationResult(w, found, err, "token") {
 		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})
@@ -116,59 +159,91 @@ func (s *Server) handleTokenBatch(w http.ResponseWriter, r *http.Request) {
 		IDs    []int64 `json:"ids"`
 		Action string  `json:"action"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-		writeErr(w, 400, "invalid_request_error", "", err.Error())
+	if !decodeAdminJSON(w, r, tokenBatchJSONLimit, &in) {
 		return
 	}
-	if in.Action == "delete" {
-		writeJSON(w, 200, map[string]any{"affected": s.pool.Delete(in.IDs)})
+	if len(in.IDs) == 0 || (in.Action != "delete" && in.Action != "enable" && in.Action != "disable" && in.Action != "reset") {
+		writeErr(w, 400, "invalid_request_error", "invalid_payload", "需要ids和有效action")
 		return
 	}
-	t, f, active := true, false, pool.StatusActive
-	n := 0
 	for _, id := range in.IDs {
-		var p pool.Patch
-		switch in.Action {
-		case "enable":
-			p.Enabled = &t
-		case "disable":
-			p.Enabled = &f
-		case "reset":
-			p.Status, p.ResetUsage = &active, true
-		default:
-			writeErr(w, 400, "invalid_request_error", "", "unknown action")
+		if id <= 0 {
+			writeErr(w, 400, "invalid_request_error", "invalid_payload", "ids必须为正整数")
 			return
 		}
-		if s.pool.Update(id, p) {
-			n++
+	}
+	if in.Action == "delete" {
+		n, err := s.pool.DeleteChecked(in.IDs)
+		if err != nil {
+			writeErr(w, 500, "server_error", "persistence_error", "管理变更持久化失败")
+			return
 		}
+		writeJSON(w, 200, map[string]any{"affected": n})
+		return
+	}
+	enabled, active := in.Action == "enable", pool.StatusActive
+	p := pool.Patch{Enabled: &enabled}
+	if in.Action == "reset" {
+		p = pool.Patch{Status: &active, ResetUsage: true}
+	}
+	n, err := s.pool.UpdateManyChecked(in.IDs, p)
+	if err != nil {
+		writeErr(w, 500, "server_error", "persistence_error", "管理变更持久化失败")
+		return
 	}
 	writeJSON(w, 200, map[string]any{"affected": n})
 }
 
-func (s *Server) checkToken(ctx context.Context, t *pool.Token) (bool, string) {
-	err := s.up.Check(ctx, t.Value)
-	active, invalid := pool.StatusActive, pool.StatusInvalid
-	if err == nil {
-		if t.Status == pool.StatusInvalid {
-			s.pool.Update(t.ID, pool.Patch{Status: &active})
-		}
-		return true, "令牌有效"
+var errStaleTokenCheck = errors.New("token changed during check")
+
+func (s *Server) checkToken(ctx context.Context, t *pool.Token) (bool, string, error) {
+	checkErr := s.up.Check(ctx, t.Value)
+	target := ""
+	if checkErr == nil && t.Status == pool.StatusInvalid {
+		target = pool.StatusActive
 	}
 	var ue *upstream.Error
-	if errors.As(err, &ue) && ue.Out == pool.OutInvalid {
-		s.pool.Update(t.ID, pool.Patch{Status: &invalid})
+	if errors.As(checkErr, &ue) && ue.Out == pool.OutInvalid {
+		target = pool.StatusInvalid
 	}
-	return false, err.Error()
+	if target != "" {
+		updated, err := s.pool.CompareAndSetStatusSnapshot(t, target)
+		if err != nil {
+			return false, "", err
+		}
+		if !updated {
+			return false, "", errStaleTokenCheck
+		}
+	}
+	if checkErr == nil {
+		return true, "令牌有效", nil
+	}
+	return false, checkErr.Error(), nil
+}
+
+func writeTokenCheckError(w http.ResponseWriter, err error) {
+	if errors.Is(err, errStaleTokenCheck) {
+		writeErr(w, 409, "conflict_error", "stale_check", "检查期间令牌已变更，请重试")
+		return
+	}
+	writeErr(w, 500, "server_error", "persistence_error", "检查状态持久化失败")
 }
 
 func (s *Server) handleTokenCheck(w http.ResponseWriter, r *http.Request) {
-	t := s.pool.Get(pathID(r))
-	if t == nil {
-		writeErr(w, 404, "invalid_request_error", "", "token not found")
+	if pathID(r) <= 0 {
+		writeErr(w, 400, "invalid_request_error", "invalid_id", "无效的token id")
 		return
 	}
-	ok, msg := s.checkToken(r.Context(), t)
+	t := s.pool.Get(pathID(r))
+	if t == nil {
+		writeErr(w, 404, "invalid_request_error", "not_found", "token not found")
+		return
+	}
+	ok, msg, err := s.checkToken(r.Context(), t)
+	if err != nil {
+		writeTokenCheckError(w, err)
+		return
+	}
 	writeJSON(w, 200, map[string]any{"ok": ok, "message": msg})
 }
 
@@ -177,6 +252,7 @@ func (s *Server) handleTokenCheckAll(w http.ResponseWriter, r *http.Request) {
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, 8)
 	okN, badN := 0, 0
+	var resultErr error
 	for _, v := range s.pool.List() {
 		t := s.pool.Get(v.ID)
 		if t == nil {
@@ -186,17 +262,24 @@ func (s *Server) handleTokenCheckAll(w http.ResponseWriter, r *http.Request) {
 		sem <- struct{}{}
 		go func() {
 			defer func() { <-sem; wg.Done() }()
-			ok, _ := s.checkToken(r.Context(), t)
+			ok, _, err := s.checkToken(r.Context(), t)
 			mu.Lock()
+			defer mu.Unlock()
+			if err != nil && (resultErr == nil || !errors.Is(err, errStaleTokenCheck)) {
+				resultErr = err
+			}
 			if ok {
 				okN++
 			} else {
 				badN++
 			}
-			mu.Unlock()
 		}()
 	}
 	wg.Wait()
+	if resultErr != nil {
+		writeTokenCheckError(w, resultErr)
+		return
+	}
 	writeJSON(w, 200, map[string]any{"ok": okN, "failed": badN})
 }
 
@@ -208,10 +291,12 @@ func (s *Server) handleKeyCreate(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Name string `json:"name"`
 	}
-	json.NewDecoder(r.Body).Decode(&in)
+	if !decodeAdminJSON(w, r, adminJSONLimit, &in) {
+		return
+	}
 	k, err := s.keys.Create(in.Name)
 	if err != nil {
-		writeErr(w, 500, "server_error", "", err.Error())
+		writeErr(w, 500, "server_error", "persistence_error", "管理变更持久化失败")
 		return
 	}
 	writeJSON(w, 200, k)
@@ -222,12 +307,30 @@ func (s *Server) handleKeyPatch(w http.ResponseWriter, r *http.Request) {
 		Name    *string `json:"name"`
 		Enabled *bool   `json:"enabled"`
 	}
-	json.NewDecoder(r.Body).Decode(&in)
-	writeJSON(w, 200, map[string]any{"ok": s.keys.Update(pathID(r), in.Name, in.Enabled)})
+	if !decodeAdminJSON(w, r, adminJSONLimit, &in) {
+		return
+	}
+	if pathID(r) <= 0 || (in.Name == nil && in.Enabled == nil) {
+		writeErr(w, 400, "invalid_request_error", "invalid_payload", "需要有效的key变更")
+		return
+	}
+	found, err := s.keys.UpdateChecked(pathID(r), in.Name, in.Enabled)
+	if !adminMutationResult(w, found, err, "key") {
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
 func (s *Server) handleKeyDelete(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, 200, map[string]any{"ok": s.keys.Delete(pathID(r))})
+	if pathID(r) <= 0 {
+		writeErr(w, 400, "invalid_request_error", "invalid_id", "无效的key id")
+		return
+	}
+	found, err := s.keys.DeleteChecked(pathID(r))
+	if !adminMutationResult(w, found, err, "key") {
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
 func startOfToday() int64 {
@@ -305,7 +408,8 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 
 	now := time.Now().Unix()
 	writeJSON(w, 200, map[string]any{
-		"pool": s.pool.Summary(),
+		"pool":         s.pool.Summary(),
+		"store_writes": s.store.Status(),
 		"today": map[string]any{
 			"total": total, "success": succ, "fail": total - succ, "avg_latency_ms": int(avgLat),
 		},
@@ -375,11 +479,13 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{
 		"version": s.build.Version, "commit": s.build.Commit, "build_time": s.build.BuildTime,
 		"upstream_base": c.UpstreamBase, "default_model": c.DefaultModel, "edit_model": c.EditModel,
-		"model_map": c.ModelMap, "daily_limit": c.DailyLimit, "token_concurrency": c.TokenConcurrency,
+		"model_map": c.ModelMap, "model_catalog": c.ModelCatalog(), "daily_limit": c.DailyLimit, "token_concurrency": c.TokenConcurrency,
 		"async_edit_models": c.AsyncEditModels, "sync_edit_models": c.EditModels,
 		"async_poll_interval_sec": int(c.AsyncPollInterval.Seconds()), "async_task_timeout_sec": int(c.AsyncTaskTimeout.Seconds()),
 		"max_retries": c.MaxRetries, "queue_timeout_sec": int(c.QueueTimeout.Seconds()),
 		"upstream_timeout_sec": int(c.UpstreamTimeout.Seconds()), "max_side": c.MaxSide,
 		"default_size": c.DefaultSize, "quality_steps": c.QualitySteps,
+		"upscale_models": c.UpscaleModels, "upscale_max_side": c.UpscaleOutputSide(),
+		"upscale_max_input_side": c.UpscaleOutputSide() / 4,
 	})
 }

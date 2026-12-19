@@ -1,0 +1,72 @@
+{
+  "upstream": "https://ai.gitee.com/v1/images/upscaling",
+  "model": "Real-ESRGAN",
+  "automatic_retries": 0,
+  "maximum_posts": 4,
+  "tests": [
+    {
+      "input_width": 256,
+      "input_height": 256,
+      "post_attempted": true,
+      "started_at": "2026-12-08T12:20:24+0000",
+      "status": 200,
+      "response_bytes": 559053,
+      "result_count": 1,
+      "image_bytes": 419238,
+      "image_sha256": "92bebae657d4a6003a6c6333d51f62670dbc3c1b304ddbc06d50e6795fa79393",
+      "output_width": 1024,
+      "output_height": 1024,
+      "exact_4x": true,
+      "format": "png",
+      "elapsed_seconds": 12.815
+    },
+    {
+      "input_width": 320,
+      "input_height": 240,
+      "post_attempted": true,
+      "started_at": "2026-12-08T12:20:36+0000",
+      "status": 200,
+      "response_bytes": 739133,
+      "result_count": 1,
+      "image_bytes": 554297,
+      "image_sha256": "069eadffb76fcf0c2ae10fe1b8fa687bd798542ebd6c0a9e6c07bff1df3ae928",
+      "output_width": 1280,
+      "output_height": 960,
+      "exact_4x": true,
+      "format": "png",
+      "elapsed_seconds": 25.222
+    },
+    {
+      "input_width": 321,
+      "input_height": 241,
+      "post_attempted": true,
+      "started_at": "2026-12-08T12:21:02+0000",
+      "status": 200,
+      "response_bytes": 741189,
+      "result_count": 1,
+      "image_bytes": 555840,
+      "image_sha256": "ed59dbea63d11ae1d6478f331cd60fc6368d36bffcc182cb9d670e27fc32c175",
+      "output_width": 1284,
+      "output_height": 964,
+      "exact_4x": true,
+      "format": "png",
+      "elapsed_seconds": 19.646
+    },
+    {
+      "input_width": 512,
+      "input_height": 256,
+      "post_attempted": true,
+      "started_at": "2026-12-08T12:21:21+0000",
+      "status": 200,
+      "response_bytes": 1108205,
+      "result_count": 1,
+      "image_bytes": 831101,
+      "image_sha256": "fe125431ea7a825bf70940693d65cdca6e01b3a5aed77fc97af400d64f2f90c9",
+      "output_width": 2048,
+      "output_height": 1024,
+      "exact_4x": true,
+      "format": "png",
+      "elapsed_seconds": 25.856
+    }
+  ]
+}

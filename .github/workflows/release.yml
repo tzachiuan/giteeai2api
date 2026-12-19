@@ -21,6 +21,10 @@ jobs:
           go-version-file: go.mod
       - run: go vet ./...
       - run: go test -race -v ./...
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: node --test web/model-catalog.test.cjs
 
   release-binaries:
     needs: test

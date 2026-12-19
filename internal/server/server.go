@@ -1,12 +1,14 @@
 package server
 
 import (
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"giteeai2api/internal/auth"
@@ -24,18 +26,26 @@ type BuildInfo struct {
 }
 
 type Server struct {
-	cfg    *config.Config
-	store  *store.Store
-	pool   *pool.Pool
-	up     *upstream.Client
-	keys   *auth.KeyStore
-	build  BuildInfo
-	secret []byte
+	cfg             *config.Config
+	store           *store.Store
+	pool            *pool.Pool
+	up              *upstream.Client
+	keys            *auth.KeyStore
+	build           BuildInfo
+	secret          []byte
+	upscaleSlots    chan struct{}
+	imageRequests   chan struct{}
+	imageExecutions chan struct{}
+	downloadImage   func(context.Context, string, int64) ([]byte, error)
+	loginSecurity   loginSecurityState
+	activeMu        sync.Mutex
+	active          sync.WaitGroup
+	closing         bool
 }
 
 func New(cfg *config.Config, st *store.Store, p *pool.Pool, up *upstream.Client, ks *auth.KeyStore, bi BuildInfo) *Server {
 	sum := sha256.Sum256([]byte("giteeai2api:" + cfg.AdminPassword))
-	return &Server{cfg: cfg, store: st, pool: p, up: up, keys: ks, build: bi, secret: sum[:]}
+	return &Server{cfg: cfg, store: st, pool: p, up: up, keys: ks, build: bi, secret: sum[:], upscaleSlots: make(chan struct{}, 1), imageRequests: make(chan struct{}, 2), imageExecutions: make(chan struct{}, 2), downloadImage: upstream.SafeDownload}
 }
 
 func (s *Server) Handler() http.Handler {
@@ -43,6 +53,7 @@ func (s *Server) Handler() http.Handler {
 	// OpenAI 兼容接口
 	mux.HandleFunc("POST /v1/images/generations", s.handleGenerations)
 	mux.HandleFunc("POST /v1/images/edits", s.handleEdits)
+	mux.HandleFunc("POST /v1/images/upscaling", s.handleUpscaling)
 	mux.HandleFunc("GET /v1/models", s.handleModels)
 	mux.Handle("GET /images/", http.StripPrefix("/images/", noDirFS(filepath.Join(s.cfg.DataDir, "images"))))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -70,13 +81,20 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PATCH /admin/api/keys/{id}", s.admin(s.handleKeyPatch))
 	mux.HandleFunc("DELETE /admin/api/keys/{id}", s.admin(s.handleKeyDelete))
 	mux.HandleFunc("GET /admin/api/logs", s.admin(s.handleLogs))
-	return cors(mux)
+	return s.trackRequests(cors(mux))
 }
 
 // StartJanitor 定期清理过期缓存图片与旧日志
-func (s *Server) StartJanitor() {
+func (s *Server) StartJanitor() { s.StartJanitorContext(context.Background()) }
+
+func (s *Server) StartJanitorContext(ctx context.Context) {
 	go func() {
+		ticker := time.NewTicker(time.Hour)
+		defer ticker.Stop()
 		for {
+			if ctx.Err() != nil {
+				return
+			}
 			dir := filepath.Join(s.cfg.DataDir, "images")
 			if entries, err := os.ReadDir(dir); err == nil {
 				for _, e := range entries {
@@ -87,7 +105,11 @@ func (s *Server) StartJanitor() {
 			}
 			before := time.Now().AddDate(0, 0, -s.cfg.LogRetentionDays).Unix()
 			s.store.Async(func(tx *sql.Tx) { store.ExecTx(tx, `DELETE FROM logs WHERE ts<?`, before) })
-			time.Sleep(time.Hour)
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
 		}
 	}()
 }

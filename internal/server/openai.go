@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -18,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"giteeai2api/internal/config"
 	"giteeai2api/internal/pool"
 	"giteeai2api/internal/store"
 	"giteeai2api/internal/upstream"
@@ -49,6 +51,9 @@ type ImageReq struct {
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
+	controller := http.NewResponseController(w)
+	_ = controller.SetWriteDeadline(time.Now().Add(30 * time.Second))
+	defer controller.SetWriteDeadline(time.Time{})
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	json.NewEncoder(w).Encode(v)
@@ -174,16 +179,6 @@ func (s *Server) parseSize(raw string) (int, int, error) {
 	return align(w), align(h), nil
 }
 
-func (s *Server) upstreamModel(m string, edit bool) string {
-	if mapped, ok := s.cfg.ModelMap[m]; ok {
-		if edit {
-			return s.cfg.EditModel
-		}
-		return mapped
-	}
-	return m
-}
-
 func estimateUsage(r *ImageReq, images, inputImages int) map[string]any {
 	text := (len(r.Prompt) + 3) / 4
 	imgIn := inputImages * 323
@@ -239,33 +234,10 @@ type logMeta struct {
 }
 
 type result struct {
-	data   []byte
-	format string
-	err    error
-}
-
-func (s *Server) runJobs(ctx context.Context, r *ImageReq, meta logMeta, call callFn, onDone func(int, result)) []result {
-	res := make([]result, r.N)
-	var wg sync.WaitGroup
-	for i := 0; i < r.N; i++ {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			start := time.Now()
-			img, tokenID, attempts, err := s.withToken(ctx, call)
-			rs := result{err: err}
-			if err == nil {
-				rs.data, rs.format = convertImage(img, r.OutputFormat, r.OutputCompression)
-			}
-			s.logReq(meta, tokenID, attempts, time.Since(start), err)
-			res[i] = rs
-			if onDone != nil {
-				onDone(i, rs)
-			}
-		}(i)
-	}
-	wg.Wait()
-	return res
+	data          []byte
+	format        string
+	err           error
+	width, height int
 }
 
 func (s *Server) logReq(m logMeta, tokenID int64, attempts int, d time.Duration, err error) {
@@ -331,6 +303,13 @@ func (s *Server) respond(w http.ResponseWriter, hr *http.Request, r *ImageReq, r
 			firstErr = err
 			continue
 		}
+		if len(items) == 0 {
+			r.width, r.height = rs.width, rs.height
+		}
+		if rs.width > 0 {
+			item["size"] = fmt.Sprintf("%dx%d", rs.width, rs.height)
+		}
+		item["output_format"] = rs.format
 		format = rs.format
 		items = append(items, item)
 	}
@@ -360,6 +339,7 @@ func (s *Server) stream(w http.ResponseWriter, r *ImageReq, prefix string, input
 	send := func(event string, v any) {
 		b, _ := json.Marshal(v)
 		mu.Lock()
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(30 * time.Second))
 		fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, b)
 		if fl != nil {
 			fl.Flush()
@@ -367,7 +347,9 @@ func (s *Server) stream(w http.ResponseWriter, r *ImageReq, prefix string, input
 		mu.Unlock()
 	}
 	done := make(chan struct{})
+	stopped := make(chan struct{})
 	go func() {
+		defer close(stopped)
 		t := time.NewTicker(15 * time.Second)
 		defer t.Stop()
 		for {
@@ -376,6 +358,7 @@ func (s *Server) stream(w http.ResponseWriter, r *ImageReq, prefix string, input
 				return
 			case <-t.C:
 				mu.Lock()
+				_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(30 * time.Second))
 				io.WriteString(w, ": ping\n\n")
 				if fl != nil {
 					fl.Flush()
@@ -395,14 +378,16 @@ func (s *Server) stream(w http.ResponseWriter, r *ImageReq, prefix string, input
 			"type":          ev,
 			"b64_json":      base64.StdEncoding.EncodeToString(rs.data),
 			"created_at":    time.Now().Unix(),
-			"size":          fmt.Sprintf("%dx%d", r.width, r.height),
+			"size":          fmt.Sprintf("%dx%d", rs.width, rs.height),
 			"quality":       r.Quality,
 			"background":    r.Background,
 			"output_format": rs.format,
-			"usage":         estimateUsage(r, 1, inputImages),
+			"usage":         estimateUsageAtSize(r, rs.width, rs.height, inputImages),
 		})
 	})
 	close(done)
+	<-stopped
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
 }
 
 func (s *Server) handleGenerations(w http.ResponseWriter, hr *http.Request) {
@@ -411,32 +396,43 @@ func (s *Server) handleGenerations(w http.ResponseWriter, hr *http.Request) {
 		writeErr(w, 401, "invalid_request_error", "invalid_api_key", "Incorrect API key provided.")
 		return
 	}
+	release, admitted := s.imageAdmission(w, hr)
+	if !admitted {
+		return
+	}
+	defer release()
 	var r ImageReq
-	if err := json.NewDecoder(io.LimitReader(hr.Body, 1<<20)).Decode(&r); err != nil {
+	if err := decodeImageJSON(w, hr, &r); err != nil {
 		writeErr(w, 400, "invalid_request_error", "invalid_json", "Invalid JSON body: "+err.Error())
+		return
+	}
+	model := strings.TrimSpace(r.Model)
+	if model == "" {
+		model = s.cfg.DefaultModel
+	}
+	if config.IsUpscaleName(s.cfg.ResolveModel(model)) {
+		writeErr(w, 400, "invalid_request_error", "model_capability_mismatch", "Upscaling requires an input image; use POST /v1/images/upscaling or /v1/images/edits.")
 		return
 	}
 	if err := s.normalize(&r); err != nil {
 		writeErr(w, 400, "invalid_request_error", "invalid_value", err.Error())
 		return
 	}
-	if s.cfg.IsEditModel(r.Model) {
+	if !s.cfg.ModelInfoFor(r.Model).Supports("generation") {
 		writeErr(w, 400, "invalid_request_error", "model_capability_mismatch",
 			fmt.Sprintf("Model %q only supports image edits, please use POST /v1/images/edits.", r.Model))
 		return
 	}
-	upModel := s.upstreamModel(r.Model, false)
+	upModel := s.cfg.ModelInfoFor(r.Model).UpstreamModel
 	body := upstream.GenParams{Model: upModel, Prompt: r.Prompt, Negative: r.NegativePrompt, Width: r.width, Height: r.height,
 		Steps: r.Steps, Guidance: r.GuidanceScale, Seed: r.Seed}.Body()
-	call := func(ctx context.Context, token string) ([]byte, error) {
-		return s.up.Post(ctx, token, "/images/generations", "application/json", body)
-	}
+	call := s.generationCall(body)
 	meta := logMeta{keyID: keyID, endpoint: "generations", model: r.Model, upstream: upModel, size: fmt.Sprintf("%dx%d", r.width, r.height)}
 	if r.Stream {
-		s.stream(w, &r, "image_generation", 0, func(onDone func(int, result)) { s.runJobs(hr.Context(), &r, meta, call, onDone) })
+		s.stream(w, &r, "image_generation", 0, func(onDone func(int, result)) { s.runImageJobs(hr.Context(), &r, meta, call, onDone) })
 		return
 	}
-	s.respond(w, hr, &r, s.runJobs(hr.Context(), &r, meta, call, nil), 0)
+	s.respond(w, hr, &r, s.runImageJobs(hr.Context(), &r, meta, call, nil), 0)
 }
 
 func (s *Server) handleEdits(w http.ResponseWriter, hr *http.Request) {
@@ -445,12 +441,12 @@ func (s *Server) handleEdits(w http.ResponseWriter, hr *http.Request) {
 		writeErr(w, 401, "invalid_request_error", "invalid_api_key", "Incorrect API key provided.")
 		return
 	}
-	if !strings.HasPrefix(strings.ToLower(hr.Header.Get("Content-Type")), "multipart/form-data") {
-		writeErr(w, 400, "invalid_request_error", "invalid_request", "Image edits require multipart/form-data.")
+	release, admitted := s.imageAdmission(w, hr)
+	if !admitted {
 		return
 	}
-	if err := hr.ParseMultipartForm(64 << 20); err != nil {
-		writeErr(w, 400, "invalid_request_error", "invalid_request", "Cannot parse multipart form: "+err.Error())
+	defer release()
+	if !parseImageMultipart(w, hr, 65<<20, s.cfg) {
 		return
 	}
 	defer hr.MultipartForm.RemoveAll()
@@ -464,6 +460,10 @@ func (s *Server) handleEdits(w http.ResponseWriter, hr *http.Request) {
 	var r ImageReq
 	r.Prompt = field("prompt")
 	r.Model = field("model")
+	if config.IsUpscaleName(s.cfg.ResolveModel(r.Model)) {
+		s.processUpscaling(w, hr, keyID, "edits")
+		return
+	}
 	r.Size = field("size")
 	r.Quality = field("quality")
 	r.ResponseFormat = field("response_format")
@@ -485,7 +485,7 @@ func (s *Server) handleEdits(w http.ResponseWriter, hr *http.Request) {
 	if r.Model == "" {
 		r.Model = s.cfg.EditModel
 	}
-	if !s.cfg.IsAsyncEditModel(r.Model) {
+	if !s.cfg.ModelInfoFor(r.Model).Supports("edits") || config.IsUpscaleName(s.cfg.ResolveModel(r.Model)) {
 		writeErr(w, 400, "invalid_request_error", "model_not_supported",
 			fmt.Sprintf("Model %q is not enabled for image edits. Enabled models: %s", r.Model, strings.Join(s.cfg.AsyncEditModels, ", ")))
 		return
@@ -545,10 +545,8 @@ func (s *Server) handleEdits(w http.ResponseWriter, hr *http.Request) {
 		r.width, r.height = ew, eh
 	}
 
-	files := hr.MultipartForm.File["image"]
-	if len(files) == 0 {
-		files = hr.MultipartForm.File["image[]"]
-	}
+	files := append([]*multipart.FileHeader{}, hr.MultipartForm.File["image"]...)
+	files = append(files, hr.MultipartForm.File["image[]"]...)
 	if len(files) == 0 {
 		writeErr(w, 400, "invalid_request_error", "invalid_value", "'image' is required")
 		return
@@ -568,13 +566,17 @@ func (s *Server) handleEdits(w http.ResponseWriter, hr *http.Request) {
 			writeErr(w, 400, "invalid_request_error", "invalid_request", "cannot read uploaded image: "+fe.Error())
 			return
 		}
-		data, re := io.ReadAll(io.LimitReader(f, 50<<20))
+		data, re := io.ReadAll(io.LimitReader(f, (50<<20)+1))
 		f.Close()
-		if re != nil {
-			writeErr(w, 400, "invalid_request_error", "invalid_request", "cannot read uploaded image: "+re.Error())
+		if re != nil || len(data) > 50<<20 {
+			writeErr(w, 400, "invalid_request_error", "invalid_request", "Cannot read bounded uploaded image.")
 			return
 		}
-		upFiles = append(upFiles, upstream.UploadFile{Field: "image", Filename: fh.Filename, ContentType: fh.Header.Get("Content-Type"), Data: data})
+		if err := validateEditInput(data, s.cfg.MaxSide); err != nil {
+			writeErr(w, 400, "invalid_request_error", "invalid_image", err.Error())
+			return
+		}
+		upFiles = append(upFiles, upstream.UploadFile{Field: "image", Filename: fh.Filename, ContentType: http.DetectContentType(data), Data: data})
 	}
 	if masks := hr.MultipartForm.File["mask"]; len(masks) > 0 {
 		fh := masks[0]
@@ -582,15 +584,25 @@ func (s *Server) handleEdits(w http.ResponseWriter, hr *http.Request) {
 			writeErr(w, 400, "invalid_request_error", "invalid_value", "'mask' must be smaller than 4MB")
 			return
 		}
-		if f, fe := fh.Open(); fe == nil {
-			if data, re := io.ReadAll(io.LimitReader(f, 4<<20)); re == nil {
-				upFiles = append(upFiles, upstream.UploadFile{Field: "mask", Filename: fh.Filename, ContentType: fh.Header.Get("Content-Type"), Data: data})
-			}
-			f.Close()
+		f, err := fh.Open()
+		if err != nil {
+			writeErr(w, 400, "invalid_request_error", "invalid_image", "Cannot read mask.")
+			return
 		}
+		data, err := io.ReadAll(io.LimitReader(f, (4<<20)+1))
+		_ = f.Close()
+		if err != nil || len(data) > 4<<20 {
+			writeErr(w, 400, "invalid_request_error", "invalid_image", "Cannot read bounded mask.")
+			return
+		}
+		if err = validateEditInput(data, s.cfg.MaxSide); err != nil {
+			writeErr(w, 400, "invalid_request_error", "invalid_image", "Invalid mask image.")
+			return
+		}
+		upFiles = append(upFiles, upstream.UploadFile{Field: "mask", Filename: fh.Filename, ContentType: http.DetectContentType(data), Data: data})
 	}
 
-	fields := map[string]string{"model": r.Model, "prompt": r.Prompt}
+	fields := map[string]string{"model": s.cfg.ResolveModel(r.Model), "prompt": r.Prompt}
 	if r.Size != "" {
 		fields["size"] = fmt.Sprintf("%dx%d", r.width, r.height)
 	}
@@ -601,22 +613,10 @@ func (s *Server) handleEdits(w http.ResponseWriter, hr *http.Request) {
 		fields["negative_prompt"] = r.NegativePrompt
 	}
 
-	call := func(ctx context.Context, token string) ([]byte, error) {
-		tctx, cancel := context.WithTimeout(ctx, s.cfg.AsyncTaskTimeout)
-		defer cancel()
-		task, te := s.up.SubmitAsyncEdit(tctx, token, fields, upFiles)
-		if te != nil {
-			return nil, te
-		}
-		fileURL, we := s.up.WaitAsyncImage(tctx, token, task.Poll, s.cfg.AsyncPollInterval)
-		if we != nil {
-			return nil, we
-		}
-		return s.up.Download(tctx, fileURL)
-	}
+	call := s.asyncEditCall(fields, upFiles)
 	meta := logMeta{keyID: keyID, endpoint: "edits", model: r.Model, upstream: "async/images/edits", size: r.Size}
 
-	results := s.runJobs(hr.Context(), &r, meta, call, nil)
+	results := s.runImageJobs(hr.Context(), &r, meta, call, nil)
 	if r.width == 0 {
 		for _, rs := range results {
 			if rs.err == nil {
@@ -635,13 +635,12 @@ func (s *Server) handleModels(w http.ResponseWriter, hr *http.Request) {
 		writeErr(w, 401, "invalid_request_error", "invalid_api_key", "Incorrect API key provided.")
 		return
 	}
-	var data []map[string]any
-	for id := range s.cfg.ModelMap {
-		data = append(data, map[string]any{"id": id, "object": "model", "created": 1700000000, "owned_by": "openai", "capabilities": []string{"generation"}})
-	}
-	data = append(data, map[string]any{"id": s.cfg.DefaultModel, "object": "model", "created": 1700000000, "owned_by": "gitee-ai", "capabilities": []string{"generation"}})
-	for _, id := range s.cfg.AsyncEditModels {
-		data = append(data, map[string]any{"id": id, "object": "model", "created": 1700000000, "owned_by": "gitee-ai", "capabilities": []string{"edits"}})
+	data := make([]map[string]any, 0)
+	for _, m := range s.cfg.ModelCatalog() {
+		if !m.Enabled {
+			continue
+		}
+		data = append(data, map[string]any{"id": m.ID, "object": "model", "created": 1700000000, "owned_by": "gitee-ai", "capabilities": m.Capabilities, "upstream_model": m.UpstreamModel, "max_output_side": m.MaxOutputSide})
 	}
 	writeJSON(w, 200, map[string]any{"object": "list", "data": data})
 }

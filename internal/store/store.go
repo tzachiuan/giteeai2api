@@ -2,12 +2,12 @@ package store
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"log"
 	"os"
 	"path/filepath"
 	"sync"
-	"time"
 
 	_ "modernc.org/sqlite"
 )
@@ -62,12 +62,34 @@ CREATE INDEX IF NOT EXISTS idx_logs_ts ON logs(ts);
 type Store struct {
 	R         *sql.DB
 	W         *sql.DB
-	ch        chan func(*sql.Tx)
+	ch        chan writeRequest
 	done      chan struct{}
 	closeOnce sync.Once
 	mu        sync.RWMutex
 	closed    bool
+	closeErr  error
+	statusMu  sync.Mutex
+	status    WriteStatus
+	asyncErr  error
 }
+
+type writeRequest struct {
+	fn   func(*sql.Tx) error
+	done chan error
+}
+
+// WriteStatus makes best-effort telemetry loss and writer failures observable.
+type WriteStatus struct {
+	Accepted  uint64
+	Dropped   uint64
+	Failed    uint64
+	LastError string
+}
+
+var (
+	ErrClosed    = errors.New("store is closed")
+	ErrQueueFull = errors.New("store write queue full")
+)
 
 func LatestSchemaVersion() int { return len(migrations) }
 
@@ -90,7 +112,7 @@ func Open(dir string) *Store {
 		log.Fatal(err)
 	}
 	r.SetMaxOpenConns(8)
-	s := &Store{R: r, W: w, ch: make(chan func(*sql.Tx), 8192), done: make(chan struct{})}
+	s := &Store{R: r, W: w, ch: make(chan writeRequest, 8192), done: make(chan struct{})}
 	go s.writer()
 	return s
 }
@@ -124,58 +146,152 @@ func migrate(db *sql.DB) error {
 	return nil
 }
 
-// Async 异步写入（日志、计数等允许毫秒级延迟落盘的数据）
-func (s *Store) Async(fn func(*sql.Tx)) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.closed {
-		return
-	}
-	select {
-	case s.ch <- fn:
-	default:
-		log.Println("store: write queue full, dropping write")
-	}
+// Async preserves the legacy callback API. Errors in legacy callbacks must be logged
+// by the callback (ExecTx does so); use AsyncChecked to observe transaction failures.
+func (s *Store) Async(fn func(*sql.Tx)) error {
+	return s.AsyncChecked(func(tx *sql.Tx) error { fn(tx); return nil })
 }
 
-// Close 刷干所有待写入事务、执行 WAL checkpoint 并关闭数据库连接
-func (s *Store) Close() {
+// AsyncChecked is best effort, for logs and counters only. Control writes use Write.
+func (s *Store) AsyncChecked(fn func(*sql.Tx) error) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var err error
+	if s.closed {
+		err = ErrClosed
+	} else {
+		select {
+		case s.ch <- writeRequest{fn: fn}:
+			s.statusMu.Lock()
+			s.status.Accepted++
+			s.statusMu.Unlock()
+			return nil
+		default:
+			err = ErrQueueFull
+		}
+	}
+	s.statusMu.Lock()
+	s.status.Dropped++
+	s.status.LastError = err.Error()
+	s.statusMu.Unlock()
+	log.Printf("store: asynchronous write rejected: %v", err)
+	return err
+}
+
+// Write commits an isolated transaction in FIFO order after all previously accepted
+// async writes. A full queue blocks instead of dropping a control-plane operation.
+// Callbacks must capture values only and must not acquire caller locks or call Store.
+func (s *Store) Write(fn func(*sql.Tx) error) error {
+	done := make(chan error, 1)
+	s.mu.RLock()
+	if s.closed {
+		s.mu.RUnlock()
+		return ErrClosed
+	}
+	s.ch <- writeRequest{fn: fn, done: done}
+	s.mu.RUnlock()
+	return <-done
+}
+
+// Flush waits for a FIFO barrier and reports any earlier asynchronous DB failure.
+func (s *Store) Flush() error {
+	if err := s.Write(nil); err != nil {
+		return err
+	}
+	s.statusMu.Lock()
+	defer s.statusMu.Unlock()
+	return s.asyncErr
+}
+
+func (s *Store) Status() WriteStatus {
+	s.statusMu.Lock()
+	defer s.statusMu.Unlock()
+	return s.status
+}
+
+// Close drains accepted work before closing connections. Concurrent callers wait
+// for the same close result; unlike the legacy implementation failures are returned.
+func (s *Store) Close() error {
 	s.closeOnce.Do(func() {
 		s.mu.Lock()
 		s.closed = true
 		close(s.ch)
 		s.mu.Unlock()
 		<-s.done
-		_, _ = s.W.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
-		_ = s.R.Close()
-		_ = s.W.Close()
+		s.statusMu.Lock()
+		s.closeErr = s.asyncErr
+		s.statusMu.Unlock()
+		_, err := s.W.Exec("PRAGMA wal_checkpoint(TRUNCATE)")
+		s.closeErr = errors.Join(s.closeErr, err, s.R.Close(), s.W.Close())
 	})
+	return s.closeErr
 }
 
 func (s *Store) writer() {
 	defer close(s.done)
-	for fn := range s.ch {
-		tx, err := s.W.Begin()
-		if err != nil {
-			log.Println("store begin:", err)
-			time.Sleep(100 * time.Millisecond)
-			continue
-		}
-		fn(tx)
-	drain:
-		for i := 0; i < 500; i++ {
-			select {
-			case f, ok := <-s.ch:
-				if !ok {
-					break drain
-				}
-				f(tx)
-			default:
-				break drain
+	var pending *writeRequest
+	for {
+		var req writeRequest
+		if pending != nil {
+			req = *pending
+			pending = nil
+		} else {
+			var ok bool
+			req, ok = <-s.ch
+			if !ok {
+				return
 			}
 		}
-		if err := tx.Commit(); err != nil {
-			log.Println("store commit:", err)
+		batch := []writeRequest{req}
+		// Preserve async batching but never consume a synchronous barrier into its
+		// predecessor's transaction: its result must describe its own isolated commit.
+		if req.done == nil {
+		drain:
+			for len(batch) < 500 {
+				select {
+				case next, ok := <-s.ch:
+					if !ok {
+						break drain
+					}
+					if next.done != nil {
+						pending = &next
+						break drain
+					}
+					batch = append(batch, next)
+				default:
+					break drain
+				}
+			}
+		}
+		var err error
+		if req.fn != nil {
+			var tx *sql.Tx
+			tx, err = s.W.Begin()
+			if err == nil {
+				for _, item := range batch {
+					if err = item.fn(tx); err != nil {
+						break
+					}
+				}
+				if err != nil {
+					_ = tx.Rollback()
+				} else {
+					err = tx.Commit()
+				}
+			}
+		}
+		if err != nil {
+			log.Printf("store: write failed: %v", err)
+			s.statusMu.Lock()
+			s.status.Failed += uint64(len(batch))
+			s.status.LastError = err.Error()
+			if req.done == nil {
+				s.asyncErr = err
+			}
+			s.statusMu.Unlock()
+		}
+		if req.done != nil {
+			req.done <- err
 		}
 	}
 }

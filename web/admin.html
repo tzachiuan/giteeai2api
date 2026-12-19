@@ -58,7 +58,7 @@ pre{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padd
   <h1>🎨 GiteeAI2API <span id="verBadge" class="badge mono" style="font-weight:400;margin-left:4px"></span></h1>
   <nav id="nav">
     <a data-tab="overview" class="on">概览</a><a data-tab="tokens">令牌池</a><a data-tab="keys">API 密钥</a>
-    <a data-tab="logs">请求日志</a><a data-tab="play">在线测试</a><a data-tab="docs">接口文档</a>
+    <a data-tab="logs">请求日志</a><a data-tab="play">文生图测试</a><a data-tab="edit-test">图像编辑测试</a><a data-tab="upscale">图像超分</a><a data-tab="docs">接口文档</a>
   </nav>
   <button class="btn sm" onclick="logout()">退出</button>
 </header>
@@ -165,6 +165,56 @@ pre{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padd
   </div>
 </section>
 
+<section id="tab-edit-test" class="hide">
+  <div class="card">
+    <h3>在线测试 /v1/images/edits</h3>
+    <p class="muted">选择具备 edits 能力的启用模型。编辑请求通过 multipart/form-data 发送；不支持 stream。</p>
+    <div class="row" style="margin-bottom:10px">
+      <select id="eKey" aria-label="编辑 API 密钥" style="min-width:260px"></select>
+      <select id="eModel" aria-label="编辑模型"></select>
+      <select id="eFormat" aria-label="输出格式"><option value="png">PNG</option><option value="jpeg">JPEG</option></select>
+    </div>
+    <textarea id="ePrompt" rows="3" style="width:100%" placeholder="描述希望对图片进行的编辑"></textarea>
+    <div class="row" style="margin-top:10px">
+      <input id="eImage" type="file" accept="image/png,image/jpeg,image/webp" aria-label="待编辑图片">
+      <button class="btn pri" id="eBtn" onclick="editTest()">提交编辑</button>
+      <button class="btn sm hide" id="eClearBtn" onclick="clearEditResults()">清空结果</button>
+      <span class="muted" id="eMsg" role="status" aria-live="polite"></span>
+    </div>
+    <div class="imgs" id="eImgs"></div>
+  </div>
+</section>
+
+<!-- 独立同步超分：不使用文生图参数或模型选择器 -->
+<section id="tab-upscale" class="hide">
+  <div class="card">
+    <h3>图像超分 /v1/images/upscaling <span class="badge">同步 · 固定 4× · 单图</span></h3>
+    <p class="muted" id="uLimits">正在读取超分配置…</p>
+    <div class="row" style="margin-bottom:14px">
+      <select id="uKey" aria-label="超分 API 密钥" style="min-width:260px"></select>
+      <select id="uModel" aria-label="超分模型"></select>
+      <label>返回格式 <select id="uResponse"><option value="b64_json">b64_json（默认预览）</option><option value="url">url（临时直链）</option></select></label>
+    </div>
+    <div class="row" style="margin-bottom:10px">
+      <label><input type="radio" name="uSource" value="file" checked onchange="changeUpscaleSource()"> 上传文件</label>
+      <label><input type="radio" name="uSource" value="url" onchange="changeUpscaleSource()"> 图片 URL</label>
+    </div>
+    <div id="uFileRow"><input id="uFile" type="file" accept="image/png,image/jpeg,image/webp" aria-label="超分源图片" onchange="inspectUpscaleFile()"></div>
+    <div id="uURLRow" class="hide"><input id="uURL" type="url" placeholder="https://example.com/input.png" aria-label="超分源图片 URL" style="width:100%" disabled oninput="resetUpscaleInput()"></div>
+    <p class="muted">PNG / JPEG / WebP，文件或 URL 二选一，输入最多 20 MiB；URL 由服务端安全下载，不在浏览器预取。超限直接拒绝，不自动缩放。这里不发送 prompt、n、stream、size 或其他生成参数。</p>
+    <div class="row" style="margin-top:10px">
+      <button class="btn pri" id="uBtn" onclick="upscale()" disabled>开始 4× 超分</button>
+      <button class="btn sm hide" id="uClearBtn" onclick="clearUpscaleResult()">清空结果</button>
+      <span class="muted" id="uMsg" role="status" aria-live="polite"></span>
+    </div>
+    <div class="two" style="margin-top:14px">
+      <div><b>输入尺寸</b><p class="mono" id="uInputSize">尚未选择图片</p></div>
+      <div><b>真实输出尺寸</b><p class="mono" id="uOutputSize">等待超分结果</p></div>
+    </div>
+    <div class="imgs" id="uImgs"></div>
+  </div>
+</section>
+
 <!-- 文档 -->
 <section id="tab-docs" class="hide">
   <div class="card"><h3>接口文档（兼容 OpenAI Images API）</h3><div id="docBody"></div></div>
@@ -217,7 +267,7 @@ function go(tab) {
   if (['overview', 'tokens', 'logs'].includes(tab)) timer = setInterval(refresh, 10000);
 }
 function refresh() {
-  ({overview: loadOverview, tokens: loadTokens, keys: loadKeys, logs: loadLogs, play: loadPlay, docs: loadDocs})[cur]?.().catch(e => toast(e.message));
+  ({overview: loadOverview, tokens: loadTokens, keys: loadKeys, logs: loadLogs, play: loadPlay, 'edit-test': loadEditTest, upscale: loadUpscale, docs: loadDocs})[cur]?.().catch(e => toast(e.message));
 }
 
 // ---------- 概览 ----------
@@ -354,11 +404,92 @@ async function loadLogs() {
 
 // ---------- 在线测试 ----------
 let playImgs = [], playSeq = 0;
+function setSelectOptions(el, items, emptyText) {
+  const previous = el.value;
+  el.replaceChildren();
+  for (const item of items) el.add(new Option(item.label || item.value, item.value));
+  if (!items.length) el.add(new Option(emptyText, ''));
+  if (items.some(item => item.value === previous)) el.value = previous;
+}
+function modelTarget(c, model) {
+  if (Array.isArray(c.model_catalog)) return c.model_catalog.find(m => m.id === model)?.upstream_model || model;
+  const map = c.model_map || {};
+  return Object.prototype.hasOwnProperty.call(map, model) ? map[model] : model;
+}
+function isUpscaleName(name) {
+  return typeof name === 'string' && name.trim().split('/').pop().toLowerCase() === 'real-esrgan';
+}
+function configuredModels(c) {
+  // The backend catalog is authoritative, including an explicitly empty catalog.
+  if (Array.isArray(c.model_catalog)) {
+    const enabled = c.model_catalog.filter(m => m && m.enabled === true && typeof m.id === 'string' && m.id && Array.isArray(m.capabilities));
+    const forCapability = capability => [...new Set(enabled.filter(m => m.capabilities.includes(capability)).map(m => m.id))];
+    return {generation: forCapability('generation'), edits: forCapability('edits'), upscaling: forCapability('upscaling')};
+  }
+  // Compatibility only: older backends do not expose model_catalog.
+  const upscaleModels = new Set(c.upscale_models || []);
+  const upscaleEnabled = [...upscaleModels].some(isUpscaleName);
+  const editModels = new Set([...(c.async_edit_models || []), ...(c.sync_edit_models || [])]);
+  const candidates = [...new Set([c.default_model, ...upscaleModels, ...editModels, ...Object.keys(c.model_map || {}), ...Object.values(c.model_map || {})].filter(m => typeof m === 'string' && m))];
+  return {
+    generation: candidates.filter(m => !isUpscaleName(modelTarget(c, m)) && !editModels.has(modelTarget(c, m))),
+    edits: candidates.filter(m => editModels.has(modelTarget(c, m))),
+    upscaling: candidates.filter(m => upscaleEnabled && isUpscaleName(modelTarget(c, m)))
+  };
+}
+function fillTestKeys(el) {
+  setSelectOptions(el, keys.filter(k => k.enabled).map(k => ({value: k.key, label: (k.name || '密钥 #' + k.id) + ' (' + String(k.key).slice(0, 10) + '…)'})), '请先在「API 密钥」创建密钥');
+}
 async function loadPlay() {
-  if (!keys.length) { const d = await api('/keys'); keys = d.data || []; }
-  const v = $('#pKey').value;
-  $('#pKey').innerHTML = keys.filter(k => k.enabled).map(k => `<option value="${k.key}">${esc(k.name || '密钥 #' + k.id)} (${k.key.slice(0, 10)}…)</option>`).join('') || '<option value="">请先在「API 密钥」创建密钥</option>';
-  if (v) $('#pKey').value = v;
+  const [c, d] = await Promise.all([api('/config'), api('/keys')]);
+  keys = d.data || [];
+  fillTestKeys($('#pKey'));
+  setSelectOptions($('#pModel'), configuredModels(c).generation.map(m => ({value: m})), '未配置文生图模型');
+}
+async function loadEditTest() {
+  const [c, d] = await Promise.all([api('/config'), api('/keys')]);
+  keys = d.data || [];
+  fillTestKeys($('#eKey'));
+  const models = configuredModels(c).edits;
+  setSelectOptions($('#eModel'), models.map(m => ({value: m})), '未配置图像编辑模型');
+  $('#eBtn').disabled = !models.length;
+}
+function clearEditResults() {
+  $('#eImgs').replaceChildren();
+  $('#eClearBtn').classList.add('hide');
+}
+async function editTest() {
+  const key = $('#eKey').value, file = $('#eImage').files[0], prompt = $('#ePrompt').value.trim();
+  if (!key) return toast('请先创建 API 密钥');
+  if (!file) return toast('请选择待编辑图片');
+  if (!prompt) return toast('请输入编辑提示词');
+  if (file.size > 50 * 1024 * 1024 || !['image/png','image/jpeg','image/webp'].includes(file.type)) return toast('仅支持不超过 50 MiB 的 PNG / JPEG / WebP 图片');
+  if (!$('#eModel').value) return toast('未配置图像编辑模型');
+  const btn = $('#eBtn'), start = Date.now(); btn.disabled = true; $('#eMsg').textContent = '正在调用 /v1/images/edits…';
+  try {
+    const form = new FormData();
+    form.set('model', $('#eModel').value); form.set('prompt', prompt); form.set('output_format', $('#eFormat').value); form.set('image', file, file.name);
+    const r = await fetch('/v1/images/edits', {method:'POST', headers:{Authorization:'Bearer '+key}, body:form});
+    const raw = await r.text(); let j;
+    try { j = raw ? JSON.parse(raw) : {}; } catch { throw new Error('HTTP '+r.status+': '+raw.slice(0,300)); }
+    if (!r.ok) throw new Error(j.error?.message || 'HTTP '+r.status);
+    if (!Array.isArray(j.data) || !j.data.length) throw new Error('编辑接口没有返回图片');
+    const host = $('#eImgs');
+    // Keep only the latest successful test result; base64 response data can be large.
+    host.replaceChildren();
+    $('#eClearBtn').classList.add('hide');
+    for (const item of j.data) {
+      const src = item.url || (item.b64_json ? 'data:image/'+(item.output_format || j.output_format || 'png')+';base64,'+item.b64_json : '');
+      if (!src) continue;
+      const card = document.createElement('div'); card.className = 'img-card';
+      const img = document.createElement('img'); img.src = src; img.alt = '编辑结果';
+      const meta = document.createElement('div'); meta.className = 'bar-act'; meta.textContent = (item.size || j.size || '图像编辑完成')+' · '+((Date.now()-start)/1000).toFixed(1)+'s';
+      card.append(img,meta); host.append(card);
+    }
+    $('#eClearBtn').classList.toggle('hide', !host.childElementCount);
+    $('#eMsg').textContent = '✅ 编辑完成 · '+((Date.now()-start)/1000).toFixed(1)+'s';
+  } catch (e) { $('#eMsg').textContent = '❌ '+e.message; }
+  finally { btn.disabled = !$('#eModel').value; }
 }
 function renderPlayImgs() {
   $('#pClearBtn').classList.toggle('hide', !playImgs.length);
@@ -394,19 +525,186 @@ async function play() {
     try { j = raw ? JSON.parse(raw) : {}; }
     catch { throw new Error(`HTTP ${r.status}: ${raw.slice(0, 300) || '响应不是有效 JSON'}`); }
     if (!r.ok) throw new Error(j.error?.message || 'HTTP ' + r.status);
-    const mime = j.output_format === 'jpeg' ? 'image/jpeg' : 'image/png';
-    const ext = j.output_format === 'jpeg' ? 'jpg' : 'png';
     const ts = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
-    const added = j.data.map((d, idx) => ({
-      id: ++playSeq,
-      src: `data:${mime};base64,${d.b64_json}`,
-      filename: `giteeai-${ts}-${idx + 1}.${ext}`,
-      meta: `${j.size} · ${j.quality}`
-    }));
+    const added = j.data.map((d, idx) => {
+      const format = d.output_format || j.output_format || 'png';
+      const mime = 'image/' + format, ext = format === 'jpeg' ? 'jpg' : format;
+      return {
+        id: ++playSeq,
+        src: d.url || `data:${mime};base64,${d.b64_json}`,
+        filename: `giteeai-${ts}-${idx + 1}.${ext}`,
+        meta: `${d.size || j.size} · ${j.quality}`
+      };
+    });
     playImgs = [...added, ...playImgs];
     renderPlayImgs();
     $('#pMsg').textContent = `✅ 完成 ${j.data.length} 张 · ${j.size} · ${j.quality} · 耗时 ${((Date.now() - t0) / 1000).toFixed(1)}s · usage ${j.usage.total_tokens} tokens`;
   } catch (e) { $('#pMsg').textContent = '❌ ' + e.message; } finally { btn.disabled = false; }
+}
+
+// ---------- 独立同步超分 ----------
+let upscaleConfig = null, upscaleBusy = false, upscaleInput = null, upscaleInputSeq = 0, upscaleResultURL = '';
+const upscaleInputBytes = 20 * 1024 * 1024, upscaleOutputBytes = 80 * 1024 * 1024;
+function upscaleBounds(c) {
+  const side = Number(c.upscale_max_side);
+  const maxSide = Number.isInteger(side) && side > 0 ? Math.min(side, 4096) : 4096;
+  const input = Number(c.upscale_max_input_side);
+  return {maxSide, maxInput: Number.isInteger(input) && input > 0 ? Math.min(input, Math.floor(maxSide / 4)) : Math.floor(maxSide / 4)};
+}
+async function loadUpscale() {
+  if (upscaleBusy) return;
+  const [c, d] = await Promise.all([api('/config'), api('/keys')]);
+  upscaleConfig = c; keys = d.data || [];
+  fillTestKeys($('#uKey'));
+  const models = configuredModels(c).upscaling;
+  setSelectOptions($('#uModel'), models.map(m => ({value: m, label: m === modelTarget(c, m) ? m : m + ' → ' + modelTarget(c, m)})), '未启用超分模型');
+  const limits = upscaleBounds(c);
+  $('#uLimits').textContent = '输出两边最多 ' + limits.maxSide + ' × ' + limits.maxSide + '；固定 4×，输入两边最多 ' + limits.maxInput + ' × ' + limits.maxInput + '。4096 为硬上限，配置只能收紧；全局超分并发上限 1。';
+  $('#uBtn').disabled = upscaleBusy || !models.length;
+}
+function resetUpscaleInput() {
+  upscaleInputSeq++; upscaleInput = null;
+  $('#uInputSize').textContent = $('#uURL').disabled ? '尚未选择图片' : 'URL 输入：提交后显示服务端读取的真实尺寸';
+}
+function changeUpscaleSource() {
+  const useURL = $('input[name="uSource"]:checked').value === 'url';
+  $('#uFile').value = ''; $('#uURL').value = '';
+  $('#uFile').disabled = useURL; $('#uURL').disabled = !useURL;
+  $('#uFileRow').classList.toggle('hide', useURL); $('#uURLRow').classList.toggle('hide', !useURL);
+  resetUpscaleInput();
+}
+function readImageSize(src) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.referrerPolicy = 'no-referrer';
+    img.onload = () => resolve({width: img.naturalWidth, height: img.naturalHeight});
+    img.onerror = () => reject(new Error('无法解码图片或加载预览'));
+    img.src = src;
+  });
+}
+async function inspectUpscaleFile() {
+  const seq = ++upscaleInputSeq, file = $('#uFile').files[0];
+  upscaleInput = null;
+  if (!file) { $('#uInputSize').textContent = '尚未选择图片'; return null; }
+  $('#uInputSize').textContent = '读取图片尺寸…';
+  let src;
+  try {
+    if (!file.size || file.size > upscaleInputBytes) throw new Error('输入文件须非空且不超过 20 MiB');
+    const h = new Uint8Array(await file.slice(0, 12).arrayBuffer());
+    const png = h[0] === 137 && h[1] === 80 && h[2] === 78 && h[3] === 71 && h[4] === 13 && h[5] === 10 && h[6] === 26 && h[7] === 10;
+    const jpeg = h[0] === 255 && h[1] === 216 && h[2] === 255;
+    const webp = String.fromCharCode(...h.slice(0, 4)) === 'RIFF' && String.fromCharCode(...h.slice(8, 12)) === 'WEBP';
+    if (!png && !jpeg && !webp) throw new Error('仅支持 PNG / JPEG / WebP 图片');
+    src = URL.createObjectURL(file);
+    const dims = await readImageSize(src), limits = upscaleBounds(upscaleConfig || {});
+    if (dims.width < 1 || dims.height < 1 || dims.width > limits.maxInput || dims.height > limits.maxInput) throw new Error('输入尺寸 ' + dims.width + ' × ' + dims.height + ' 超限；两边须 ≤ ' + limits.maxInput + '，不自动缩放');
+    if (seq !== upscaleInputSeq) return null;
+    upscaleInput = {file, ...dims};
+    $('#uInputSize').textContent = dims.width + ' × ' + dims.height + ' · ' + (file.size / 1024 / 1024).toFixed(2) + ' MiB；预期 4×：' + dims.width * 4 + ' × ' + dims.height * 4;
+    return upscaleInput;
+  } catch (e) {
+    if (seq === upscaleInputSeq) $('#uInputSize').textContent = '❌ ' + e.message;
+    return null;
+  } finally { if (src) URL.revokeObjectURL(src); }
+}
+function setUpscaleBusy(busy) {
+  upscaleBusy = busy;
+  document.querySelectorAll('#tab-upscale input, #tab-upscale select').forEach(el => { el.disabled = busy; });
+  if (!busy) {
+    const useURL = $('input[name="uSource"]:checked').value === 'url';
+    $('#uFile').disabled = useURL; $('#uURL').disabled = !useURL;
+  }
+  $('#uBtn').disabled = busy || !$('#uModel').value;
+  $('#uClearBtn').disabled = busy;
+}
+function clearUpscaleResult() {
+  $('#uImgs').replaceChildren();
+  if (upscaleResultURL) URL.revokeObjectURL(upscaleResultURL);
+  upscaleResultURL = '';
+  $('#uOutputSize').textContent = '等待超分结果';
+  $('#uClearBtn').classList.add('hide');
+}
+function parsePixelSize(value) {
+  const parts = typeof value === 'string' && /^\d+x\d+$/.test(value) ? value.split('x').map(Number) : [];
+  return parts.length === 2 && parts.every(v => Number.isSafeInteger(v) && v > 0) ? {width: parts[0], height: parts[1]} : null;
+}
+function safeUpscaleURL(value) {
+  if (typeof value !== 'string' || !value.trim()) throw new Error('响应缺少图片 URL');
+  const url = new URL(value, location.href);
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error('响应包含不安全的图片 URL');
+  return url.href;
+}
+function upscalePreviewSource(item, format) {
+  if (typeof item.b64_json !== 'string' || !item.b64_json) return {src: safeUpscaleURL(item.url), objectURL: false};
+  const b64 = item.b64_json;
+  if (b64.length > Math.ceil(upscaleOutputBytes / 3) * 4 || !/^[A-Za-z0-9+/]*={0,2}$/.test(b64)) throw new Error('响应图片 Base64 无效或超过 80 MiB');
+  const parts = [], chunk = 512 * 1024;
+  let bytes = 0;
+  for (let i = 0; i < b64.length; i += chunk) {
+    const decoded = atob(b64.slice(i, i + chunk)), part = new Uint8Array(decoded.length);
+    for (let n = 0; n < decoded.length; n++) part[n] = decoded.charCodeAt(n);
+    bytes += part.length;
+    if (bytes > upscaleOutputBytes) throw new Error('输出图片超过 80 MiB');
+    parts.push(part);
+  }
+  const mime = {png: 'image/png', jpeg: 'image/jpeg', webp: 'image/webp'}[format];
+  return {src: URL.createObjectURL(new Blob(parts, {type: mime})), objectURL: true};
+}
+async function renderUpscaleResult(j, localInput) {
+  if (!Array.isArray(j.data) || j.data.length !== 1 || !j.data[0] || !['png', 'jpeg', 'webp'].includes(j.output_format)) throw new Error('超分响应格式无效');
+  const limits = upscaleBounds(upscaleConfig || {}), output = parsePixelSize(j.size), input = parsePixelSize(j.input_size);
+  if (!output || output.width > limits.maxSide || output.height > limits.maxSide) throw new Error('响应输出尺寸无效或超限');
+  if (!input || input.width * 4 !== output.width || input.height * 4 !== output.height) throw new Error('响应未提供有效的真实输入尺寸或不是精确 4× 输出');
+  if (localInput && (localInput.width !== input.width || localInput.height !== input.height)) throw new Error('服务端输入尺寸与本地文件尺寸不一致');
+  const source = upscalePreviewSource(j.data[0], j.output_format);
+  clearUpscaleResult();
+  if (source.objectURL) upscaleResultURL = source.src;
+  const card = document.createElement('div'), img = document.createElement('img'), actions = document.createElement('div'), meta = document.createElement('span'), download = document.createElement('a');
+  card.className = 'img-card'; actions.className = 'bar-act'; meta.className = 'muted';
+  img.alt = '4× 超分结果'; img.referrerPolicy = 'no-referrer'; img.style.objectFit = 'contain'; img.style.cursor = 'default';
+  download.className = 'btn sm'; download.href = source.src; download.rel = 'noopener noreferrer'; download.download = 'upscaled-' + Date.now() + '.' + (j.output_format === 'jpeg' ? 'jpg' : j.output_format); download.textContent = '下载';
+  meta.textContent = j.size + ' · ' + j.output_format + ' · ' + (source.objectURL ? 'b64_json' : 'url');
+  actions.append(meta, download); card.append(img, actions); $('#uImgs').append(card);
+  $('#uInputSize').textContent = input.width + ' × ' + input.height + '（服务端实际读取）';
+  $('#uOutputSize').textContent = j.size + '（服务端解码尺寸；正在加载预览核对）';
+  $('#uClearBtn').classList.remove('hide');
+  img.onload = () => {
+    if (!img.isConnected) return;
+    const actual = img.naturalWidth + 'x' + img.naturalHeight;
+    $('#uOutputSize').textContent = actual + '（浏览器实测）' + (actual === j.size ? ' · 与响应一致' : ' · ⚠ 与响应 size 不一致');
+  };
+  img.onerror = () => { if (!img.isConnected) return; $('#uOutputSize').textContent = j.size + '（服务端实际尺寸；预览加载失败，请尝试下载）'; };
+  img.src = source.src;
+}
+async function upscale() {
+  if (upscaleBusy) return;
+  const key = $('#uKey').value, model = $('#uModel').value, useURL = $('input[name="uSource"]:checked').value === 'url';
+  if (!key || !model || !upscaleConfig) return toast('请先配置超分模型并创建 API 密钥');
+  if (!configuredModels(upscaleConfig).upscaling.includes(model)) return toast('所选模型不是已启用的超分模型');
+  const start = Date.now(); setUpscaleBusy(true);
+  $('#uMsg').textContent = '准备输入…';
+  try {
+    const form = new FormData(); let localInput = null;
+    form.append('model', model);
+    form.append('response_format', $('#uResponse').value === 'url' ? 'url' : 'b64_json');
+    if (useURL) {
+      const url = new URL($('#uURL').value.trim());
+      if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error('请输入不含用户名和密码的 HTTP(S) 图片 URL');
+      form.append('image', url.href);
+    } else {
+      localInput = await inspectUpscaleFile();
+      if (!localInput) throw new Error('请选择符合格式、文件大小和尺寸限制的单张图片');
+      form.append('image', localInput.file);
+    }
+    $('#uMsg').textContent = '同步超分中，请等待；不支持 stream…';
+    const r = await fetch('/v1/images/upscaling', {method: 'POST', headers: {Authorization: 'Bearer ' + key}, body: form});
+    const raw = await r.text(); let j;
+    try { j = raw ? JSON.parse(raw) : {}; } catch { throw new Error('HTTP ' + r.status + '：响应不是有效 JSON'); }
+    if (!r.ok) throw new Error(j.error?.message || 'HTTP ' + r.status);
+    await renderUpscaleResult(j, localInput);
+    $('#uMsg').textContent = '✅ 超分完成 · ' + j.input_size + ' → ' + j.size + ' · ' + j.output_format + ' · 耗时 ' + ((Date.now() - start) / 1000).toFixed(1) + 's';
+  } catch (e) { $('#uMsg').textContent = '❌ ' + e.message; }
+  finally { setUpscaleBusy(false); }
 }
 
 // ---------- 文档 ----------
@@ -415,22 +713,28 @@ async function loadDocs() {
   const mapEntries = Object.entries(c.model_map || {});
   const mapText = mapEntries.length ? mapEntries.map(([k, v]) => `<code class="mono">${esc(k)}</code> → ${esc(v)}`).join('，') : '无（未配置映射，模型名原样透传给 Gitee AI，可直接在 <code class="mono">MODEL_MAP</code> 中配置别名）';
   const qLabel = {auto: '自动', low: '低', medium: '中', high: '高', xhigh: '极高', max: '最高'};
-  const qText = Object.entries(c.quality_steps).sort((a, b) => a[1] - b[1]).map(([k, v]) => `${qLabel[k] ? qLabel[k] + ' ' : ''}<code class="mono">${esc(k)}</code>=${v} 步`).join('，');
+  const qText = Object.entries(c.quality_steps).sort((a, b) => a[1] - b[1]).map(([k, v]) => `${qLabel[k] ? qLabel[k] + ' ' : ''}<code class="mono">${esc(k)}</code>=${esc(v)} 步`).join('，');
   const editText = (c.async_edit_models || []).map((m) => `<code class="mono">${esc(m)}</code>`).join('，') || '未启用';
+  const upscaleText = (c.upscale_models || []).map(m => `<code class="mono">${esc(m)}</code>`).join('，') || '未启用';
+  const catalogText = Array.isArray(c.model_catalog) ? '<h4>统一模型能力目录</h4><div class="tbl"><table><thead><tr><th>模型</th><th>上游目标</th><th>能力</th><th>状态</th><th>最大输出单边</th></tr></thead><tbody>' + c.model_catalog.map(m => '<tr><td class="mono">' + esc(m.id) + '</td><td class="mono">' + esc(m.upstream_model) + '</td><td>' + esc((m.capabilities || []).join(' / ')) + '</td><td>' + (m.enabled ? '启用' : '未启用') + '</td><td>' + esc(m.max_output_side) + '</td></tr>').join('') + '</tbody></table></div>' : '';
+  const upscaleLimit = upscaleBounds(c);
   $('#docBody').innerHTML = `
-  <p><b>Base URL</b>：<code class="mono">${base}/v1</code>　<b>鉴权</b>：<code class="mono">Authorization: Bearer sk-xxx</code>（或 <code class="mono">x-api-key: sk-xxx</code>，在「API 密钥」创建）</p>
-  <p><b>模型映射</b>：${mapText}。</p>
-  <p><b>改图模型</b>（仅 <code class="mono">/v1/images/edits</code>）：${editText}；文生图模型不能用于改图，未启用的模型会被直接拒绝（<code class="mono">400 model_not_supported</code>）。</p>
-  <p><b>尺寸限制</b>：最大支持 <b>${c.max_side}×${c.max_side}</b>（单边最小 256，超出 ${c.max_side}×${c.max_side} 直接返回 <code class="mono">400 invalid_value</code>，宽高自动 16 对齐，宽高比 ≤ 3:1）；<code class="mono">size=auto</code> 或省略时默认 <code class="mono">${c.default_size}</code>。</p>
-  <p><b>质量档位 → 推理步数</b>：${qText}；<code class="mono">auto</code>/<code class="mono">standard</code> 按 <code class="mono">medium</code> 处理，可用 <code class="mono">num_inference_steps</code> 直接覆盖；<b>令牌池</b>：单令牌每日 ${c.daily_limit || '不限'} 张，单令牌并发 ${c.token_concurrency}，失败换令牌重试 ${c.max_retries} 次。</p>
+  <p><b>Base URL</b>：<code class="mono">${esc(base)}/v1</code>　<b>鉴权</b>：<code class="mono">Authorization: Bearer sk-xxx</code>（或 <code class="mono">x-api-key: sk-xxx</code>，在「API 密钥」创建）</p>
+  <p><b>模型映射</b>：${mapText}。仅解析一层，不递归追踪别名；在线测试优先按后端能力目录选择启用模型。</p>
+  ${catalogText}
+  <p><b>异步改图模型</b>（<code class="mono">/v1/images/edits</code>）：${editText}；Qwen 等仍走异步任务路径。</p>
+  <p><b>同步超分模型</b>：${upscaleText}（独立 <code class="mono">/v1/images/upscaling</code>，兼容 edits 显式指定超分模型）；别名按 <code class="mono">MODEL_MAP</code> 的真实 target 识别，不可用于文生图。</p>
+  <p><b>文生图尺寸限制</b>：最大支持 <b>${esc(c.max_side)}×${esc(c.max_side)}</b>（单边最小 256，超出 ${esc(c.max_side)}×${esc(c.max_side)} 直接返回 <code class="mono">400 invalid_value</code>，宽高自动 16 对齐，宽高比 ≤ 3:1）；<code class="mono">size=auto</code> 或省略时默认 <code class="mono">${esc(c.default_size)}</code>。</p>
+  <p><b>质量档位 → 推理步数</b>：${qText}；<code class="mono">auto</code>/<code class="mono">standard</code> 按 <code class="mono">medium</code> 处理，可用 <code class="mono">num_inference_steps</code> 直接覆盖；<b>令牌池</b>：单令牌每日 ${esc(c.daily_limit || '不限')} 张，单令牌并发 ${esc(c.token_concurrency)}，受理前失败最多换令牌重试 ${esc(c.max_retries)} 次；上游受理即消费额度，令牌成功计数表示上游接受，不代表图片后处理成功。</p>
 
   <h4>接口一览</h4>
   <div class="tbl"><table>
     <thead><tr><th>方法与路径</th><th>状态</th><th>说明</th></tr></thead>
     <tbody>
       <tr><td class="mono">POST /v1/images/generations</td><td><span class="badge ok">支持</span></td><td>文生图（兼容 OpenAI Images API，支持 SSE 流式）</td></tr>
+      <tr><td class="mono">POST /v1/images/upscaling</td><td><span class="badge ok">支持</span></td><td>单图同步 4× 超分；multipart 文件或 URL；无 usage</td></tr>
       <tr><td class="mono">GET /v1/models</td><td><span class="badge ok">支持</span></td><td>获取可用模型列表</td></tr>
-      <tr><td class="mono">POST /v1/images/edits</td><td><span class="badge ok">支持</span></td><td>图像编辑（multipart/form-data，走上游异步任务接口；仅限改图模型）</td></tr>
+      <tr><td class="mono">POST /v1/images/edits</td><td><span class="badge ok">支持</span></td><td>图像编辑：Qwen 异步改图；显式 Real-ESRGAN 或别名为同步超分</td></tr>
     </tbody>
   </table></div>
 
@@ -440,7 +744,7 @@ async function loadDocs() {
     <tbody>
       <tr><td class="mono">prompt</td><td>string</td><td>必填</td><td>画面描述提示词（支持中英文，最长 32000 字符）</td></tr>
       <tr><td class="mono">model</td><td>string</td><td class="mono">${esc(c.default_model)}</td><td>上游模型名，原样透传；如需 OpenAI 别名请在 <code class="mono">MODEL_MAP</code> 中配置</td></tr>
-      <tr><td class="mono">size</td><td>string</td><td class="mono">${c.default_size}</td><td><code class="mono">auto</code> 或 <code class="mono">WxH</code>，最大 <b>${c.max_side}×${c.max_side}</b>。推荐：1024x1024 / 1536x1024 / 1024x1536 / 2048x2048 / 2048x1536 / 1536x2048 / 2048x1152 / 1152x2048</td></tr>
+      <tr><td class="mono">size</td><td>string</td><td class="mono">${esc(c.default_size)}</td><td><code class="mono">auto</code> 或 <code class="mono">WxH</code>，最大 <b>${esc(c.max_side)}×${esc(c.max_side)}</b>。推荐：1024x1024 / 1536x1024 / 1024x1536 / 2048x2048 / 2048x1536 / 1536x2048 / 2048x1152 / 1152x2048</td></tr>
       <tr><td class="mono">quality</td><td>string</td><td class="mono">medium</td><td><code class="mono">auto</code> / <code class="mono">low</code> / <code class="mono">medium</code> / <code class="mono">high</code> / <code class="mono">xhigh</code> / <code class="mono">max</code>（<code class="mono">standard</code>→medium，<code class="mono">hd</code>→high）</td></tr>
       <tr><td class="mono">n</td><td>int</td><td>1</td><td>并发生成张数，范围 1~10</td></tr>
       <tr><td class="mono">response_format</td><td>string</td><td class="mono">b64_json</td><td><code class="mono">b64_json</code>（Base64）或 <code class="mono">url</code>（本地临时直链）</td></tr>
@@ -451,28 +755,51 @@ async function loadDocs() {
     </tbody>
   </table></div>
 
-  <h4>图像编辑（POST /v1/images/edits，multipart/form-data）</h4>
+  <h4>异步图像编辑（Qwen 等，POST /v1/images/edits，multipart/form-data）</h4>
   <div class="tbl"><table>
     <thead><tr><th>字段</th><th>类型</th><th>说明</th></tr></thead>
     <tbody>
-      <tr><td class="mono">image</td><td>file</td><td><b>必填</b>，可重复传 1~16 张；单张 &lt; 50MB</td></tr>
+      <tr><td class="mono">image</td><td>file</td><td><b>必填</b>，可重复传 1~16 张；单张最多50 MiB，所有图片（含mask）合计最多64 MiB</td></tr>
       <tr><td class="mono">prompt</td><td>string</td><td><b>必填</b>，编辑指令</td></tr>
       <tr><td class="mono">model</td><td>string</td><td>改图模型，缺省为 <code class="mono">${esc(c.edit_model)}</code></td></tr>
-      <tr><td class="mono">mask</td><td>file</td><td>可选，&lt; 4MB，用于局部重绘（是否生效取决于上游模型）</td></tr>
+      <tr><td class="mono">mask</td><td>file</td><td>可选，最多4 MiB，计入64 MiB总图片预算，用于局部重绘（是否生效取决于上游模型）</td></tr>
       <tr><td class="mono">size</td><td>string</td><td>可选，<code class="mono">auto</code> 或 <code class="mono">WxH</code>；省略时按生成结果回填</td></tr>
       <tr><td class="mono">n</td><td>int</td><td>1~10（逐张调用上游异步任务）</td></tr>
       <tr><td class="mono">quality</td><td>string</td><td>六档 <code class="mono">auto/low/medium/high/xhigh/max</code>，映射推理步数</td></tr>
       <tr><td class="mono">response_format / output_format</td><td>string</td><td>与文生图一致（<code class="mono">b64_json</code> / <code class="mono">url</code>，<code class="mono">png</code>/<code class="mono">jpeg</code>/<code class="mono">webp</code>）</td></tr>
     </tbody>
   </table></div>
-  <p>说明：上游把改图能力放在异步任务接口（提交 → 轮询 → 取回图片），单次通常 20~40 秒；<code class="mono">background=transparent</code> 与 <code class="mono">stream=true</code> 暂不支持。</p>
+  <p>说明：上游把改图能力放在异步任务接口（提交 → 轮询 → 取回图片），受理后只重试同一task的轮询/下载，不重新提交；单次通常 20~40 秒；<code class="mono">background=transparent</code> 与 <code class="mono">stream=true</code> 暂不支持。</p>
 
-  <h4>cURL 调用示例</h4>
-<pre>curl ${base}/v1/images/generations \\
+  <p>资源硬预算：edits请求体最多65 MiB（图片合计64 MiB、metadata/封装预算1 MiB）；超分在edits识别model后使用20 MiB图片边界，model较晚时单个image最多先读50 MiB，再校验20 MiB。每请求累计结果字节最多128 MiB（不同于超分单图输出80 MiB）；全局活跃图像HTTP请求上限2（解析前至响应），运行解码/转码执行上限2，超分仍为1。这是有界同步请求，不是后台任务队列。</p>
+
+  <h4>同步图像超分（Real-ESRGAN，双入口）</h4>
+  <p>原生 <code class="mono">POST /v1/images/upscaling</code> 使用 multipart/form-data；<b>model 必填</b>（Real-ESRGAN 或指向已启用超分模型的别名），<b>image 必填</b>（一个文件或一个 HTTP(S) URL，二者互斥）；<code class="mono">response_format=b64_json</code> 为默认，可改 <code class="mono">url</code>。不发送 prompt、n、stream、size、quality 等生成参数。</p>
+  <p>固定 4×，输出两边最多 <b>${upscaleLimit.maxSide}×${upscaleLimit.maxSide}</b>（硬上限4096，可配置更小），输入两边最多 <b>${upscaleLimit.maxInput}×${upscaleLimit.maxInput}</b>；<b>不自动缩放</b>。支持 PNG/JPEG/WebP 输入，图片输入最多20 MiB，原生multipart请求体最多21 MiB（含metadata/封装）；输出最多80 MiB、上游JSON最多112 MiB；URL由服务端安全下载，拒绝本机/内网等受限地址，全局超分并发上限1。</p>
+  <p>兼容 <code class="mono">/v1/images/edits</code> 时必须显式指定超分模型；prompt 可携带但不使用，n 仅省略或1，size 仅为空/省略、auto或真实输入的精确4×，不允许mask/stream。省略model仍按既有改图默认行为；<b>Qwen异步逻辑不变</b>。</p>
+  <p>两个入口的本地转码扩展：output_format 可省略（保留上游实际格式）或 png/jpeg（jpg 别名）；output_compression 仅在 jpeg 时可用，整数1~100。这些是网关扩展，不是上游生成参数。无需全局更改 Base URL 或 UPSTREAM_BASE。</p>
+<pre>curl ${esc(base)}/v1/images/upscaling \\
+  -H "Authorization: Bearer sk-xxx" \\
+  -F "model=Real-ESRGAN" \\
+  -F "image=@input.png;type=image/png" \\
+  -F "response_format=b64_json"</pre>
+  <p>URL输入用 <code class="mono">-F "image=https://example.com/input.webp"</code> 替换文件行；URL返回用 <code class="mono">response_format=url</code>。兼容调用仅将路径换成 <code class="mono">/v1/images/edits</code>，继续显式传超分model。</p>
+<pre>{
+  "created": 1796731200,
+  "data": [{"b64_json": "iVBORw0KGgo..."}],
+  "input_size": "320x240",
+  "size": "1280x960",
+  "scale": 4,
+  "output_format": "png"
+}</pre>
+  <p>响应 input_size/size 来自真实图片，output_format 为实际格式，<b>不返回 usage</b>。url模式下data[0]为url字段。2026-12-08四次真实探针均HTTP200精确4×：256×256→1024×1024、320×240→1280×960、321×241→1284×964、512×256→2048×1024；已测样本不要求2的幂、偶数或16对齐，但不承诺任意尺寸可用。4096×4096为用户提供的上游限制，本轮未实测4K极限；本地硬边界以mock验证。</p>
+
+  <h4>cURL 调用示例（文生图）</h4>
+<pre>curl ${esc(base)}/v1/images/generations \\
   -H "Authorization: Bearer sk-xxx" \\
   -H "Content-Type: application/json" \\
   -d '{
-    "model": "${c.default_model}",
+    "model": "${esc(c.default_model)}",
     "prompt": "一只可爱的柴犬，水彩风格",
     "size": "2048x1536",
     "quality": "high",
@@ -481,9 +808,9 @@ async function loadDocs() {
   }'</pre>
 
   <h4>cURL 调用示例（图像编辑）</h4>
-<pre>curl ${base}/v1/images/edits \\
+<pre>curl ${esc(base)}/v1/images/edits \\
   -H "Authorization: Bearer sk-xxx" \\
-  -F "model=${c.edit_model}" \\
+  -F "model=${esc(c.edit_model)}" \\
   -F "prompt=把背景换成蓝色渐变" \\
   -F "image=@input.png;type=image/png"</pre>
 
@@ -491,11 +818,11 @@ async function loadDocs() {
 <pre>from openai import OpenAI
 import base64
 
-client = OpenAI(base_url="${base}/v1", api_key="sk-xxx")
-img = client.images.generate(model="${c.default_model}", prompt="赛博朋克风格的城市夜景", size="1536x1024")
+client = OpenAI(base_url="${esc(base)}/v1", api_key="sk-xxx")
+img = client.images.generate(model="${esc(c.default_model)}", prompt="赛博朋克风格的城市夜景", size="1536x1024")
 open("out.png", "wb").write(base64.b64decode(img.data[0].b64_json))</pre>
 
-  <h4>响应示例 &amp; 流式 SSE</h4>
+  <h4>文生图响应示例 &amp; 流式 SSE（不适用于超分）</h4>
 <pre>{
   "created": 1763960000,
   "data": [{ "b64_json": "iVBORw0KGgo..." }],

@@ -69,8 +69,9 @@ func (ks *KeyStore) Auth(r *http.Request) (int64, bool) {
 	k.UsedTotal++
 	k.LastUsedAt = time.Now().Unix()
 	id, used, last := k.ID, k.UsedTotal, k.LastUsedAt
-	ks.store.Async(func(tx *sql.Tx) {
-		store.ExecTx(tx, `UPDATE api_keys SET used_total=?,last_used_at=? WHERE id=?`, used, last, id)
+	ks.store.AsyncChecked(func(tx *sql.Tx) error {
+		_, err := tx.Exec(`UPDATE api_keys SET used_total=?,last_used_at=? WHERE id=?`, used, last, id)
+		return err
 	})
 	return id, true
 }
@@ -87,53 +88,83 @@ func (ks *KeyStore) List() []APIKey {
 
 func (ks *KeyStore) Create(name string) (*APIKey, error) {
 	b := make([]byte, 24)
-	rand.Read(b)
-	k := &APIKey{Name: name, Key: "sk-" + hex.EncodeToString(b), Enabled: true, CreatedAt: time.Now().Unix()}
-	res, err := ks.store.W.Exec(`INSERT INTO api_keys(name,key,created_at) VALUES(?,?,?)`, k.Name, k.Key, k.CreatedAt)
+	if _, err := rand.Read(b); err != nil {
+		return nil, err
+	}
+	k := APIKey{Name: name, Key: "sk-" + hex.EncodeToString(b), Enabled: true, CreatedAt: time.Now().Unix()}
+	ks.mu.Lock()
+	defer ks.mu.Unlock()
+	err := ks.store.Write(func(tx *sql.Tx) error {
+		res, err := tx.Exec("INSERT INTO api_keys(name,key,created_at) VALUES(?,?,?)", k.Name, k.Key, k.CreatedAt)
+		if err != nil {
+			return err
+		}
+		k.ID, err = res.LastInsertId()
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
-	k.ID, _ = res.LastInsertId()
-	ks.mu.Lock()
-	ks.keys[k.Key] = k
-	ks.mu.Unlock()
-	return k, nil
+	ks.keys[k.Key] = &k
+	snapshot := k
+	return &snapshot, nil
 }
 
 func (ks *KeyStore) Update(id int64, name *string, enabled *bool) bool {
+	ok, _ := ks.UpdateChecked(id, name, enabled)
+	return ok
+}
+
+func (ks *KeyStore) UpdateChecked(id int64, name *string, enabled *bool) (bool, error) {
 	ks.mu.Lock()
 	defer ks.mu.Unlock()
 	for _, k := range ks.keys {
-		if k.ID == id {
-			if name != nil {
-				k.Name = *name
-			}
-			if enabled != nil {
-				k.Enabled = *enabled
-			}
-			n, e := k.Name, k.Enabled
-			ks.store.Async(func(tx *sql.Tx) {
-				store.ExecTx(tx, `UPDATE api_keys SET name=?,enabled=? WHERE id=?`, n, e, id)
-			})
-			return true
+		if k.ID != id {
+			continue
 		}
+		next := *k
+		if name != nil {
+			next.Name = *name
+		}
+		if enabled != nil {
+			next.Enabled = *enabled
+		}
+		err := ks.store.Write(func(tx *sql.Tx) error {
+			_, err := tx.Exec("UPDATE api_keys SET name=?,enabled=? WHERE id=?", next.Name, next.Enabled, id)
+			return err
+		})
+		if err != nil {
+			return false, err
+		}
+		*k = next
+		return true, nil
 	}
-	return false
+	return false, nil
 }
 
 func (ks *KeyStore) Delete(id int64) bool {
+	ok, _ := ks.DeleteChecked(id)
+	return ok
+}
+
+func (ks *KeyStore) DeleteChecked(id int64) (bool, error) {
 	ks.mu.Lock()
 	defer ks.mu.Unlock()
 	for key, k := range ks.keys {
-		if k.ID == id {
-			delete(ks.keys, key)
-			ks.store.Async(func(tx *sql.Tx) {
-				store.ExecTx(tx, `DELETE FROM api_keys WHERE id=?`, id)
-			})
-			return true
+		if k.ID != id {
+			continue
 		}
+		err := ks.store.Write(func(tx *sql.Tx) error {
+			_, err := tx.Exec("DELETE FROM api_keys WHERE id=?", id)
+			return err
+		})
+		if err != nil {
+			return false, err
+		}
+		delete(ks.keys, key)
+		return true, nil
 	}
-	return false
+	return false, nil
 }
 
 func (ks *KeyStore) Names() map[int64]string {

@@ -31,6 +31,8 @@ type Config struct {
 	QueueTimeout      time.Duration
 	UpstreamTimeout   time.Duration
 	MaxSide           int
+	UpscaleModels     []string
+	UpscaleMaxSide    int
 	DefaultSize       string
 	QualitySteps      map[string]int
 	DefaultNegative   string
@@ -84,6 +86,8 @@ func Load() *Config {
 		QueueTimeout:      time.Duration(envInt("QUEUE_TIMEOUT_SEC", 60)) * time.Second,
 		UpstreamTimeout:   time.Duration(envInt("UPSTREAM_TIMEOUT_SEC", 180)) * time.Second,
 		MaxSide:           envInt("MAX_SIDE", 2048),
+		UpscaleModels:     splitList(env("UPSCALE_MODELS", "Real-ESRGAN")),
+		UpscaleMaxSide:    min(max(envInt("UPSCALE_MAX_SIDE", 4096), 4), 4096),
 		DefaultSize:       env("DEFAULT_SIZE", "1024x1024"),
 		DefaultNegative:   env("DEFAULT_NEGATIVE_PROMPT", ""),
 		PublicBaseURL:     strings.TrimRight(env("PUBLIC_BASE_URL", ""), "/"),
@@ -148,5 +152,40 @@ func (c *Config) IsAsyncEditModel(m string) bool { return contains(c.AsyncEditMo
 
 // IsEditModel 判断模型是否为改图模型（不参与文生图）
 func (c *Config) IsEditModel(m string) bool {
-	return c.IsAsyncEditModel(m) || contains(c.EditModels, m)
+	target := c.ResolveModel(m)
+	return c.IsAsyncEditModel(target) || contains(c.EditModels, target) || IsUpscaleName(target)
+}
+
+// ResolveModel resolves one configured alias consistently for capability routing.
+func (c *Config) ResolveModel(m string) string {
+	if target, ok := c.ModelMap[m]; ok {
+		return target
+	}
+	return m
+}
+
+// IsUpscaleName also recognizes the upstream case-insensitive namespaced form.
+func IsUpscaleName(m string) bool {
+	parts := strings.Split(strings.TrimSpace(m), "/")
+	return strings.EqualFold(parts[len(parts)-1], "Real-ESRGAN")
+}
+
+func (c *Config) IsUpscaleModel(m string) bool {
+	if !IsUpscaleName(c.ResolveModel(m)) {
+		return false
+	}
+	for _, enabled := range c.UpscaleModels {
+		if IsUpscaleName(enabled) {
+			return true
+		}
+	}
+	return false
+}
+
+// UpscaleOutputSide is a hard safety boundary, even for programmatic Config values.
+func (c *Config) UpscaleOutputSide() int {
+	if c.UpscaleMaxSide <= 0 {
+		return 4096
+	}
+	return min(max(c.UpscaleMaxSide, 4), 4096)
 }

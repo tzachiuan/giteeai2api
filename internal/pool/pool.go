@@ -36,6 +36,7 @@ var (
 )
 
 type Token struct {
+	revision     uint64
 	ID           int64  `json:"id"`
 	Name         string `json:"name"`
 	Value        string `json:"-"`
@@ -56,17 +57,18 @@ type Token struct {
 }
 
 type Pool struct {
-	cfg    *config.Config
-	store  *store.Store
-	mu     sync.Mutex
-	tokens []*Token
-	rr     int
-	day    string
-	wake   chan struct{}
+	cfg          *config.Config
+	store        *store.Store
+	mu           sync.Mutex
+	tokens       []*Token
+	rr           int
+	day          string
+	wake         chan struct{}
+	reservations map[*Token]int
 }
 
 func New(cfg *config.Config, s *store.Store) *Pool {
-	p := &Pool{cfg: cfg, store: s, wake: make(chan struct{})}
+	p := &Pool{cfg: cfg, store: s, wake: make(chan struct{}), reservations: make(map[*Token]int)}
 	rows, err := s.R.Query(`SELECT id,name,token,enabled,status,daily_limit,used_today,used_date,
 		success_total,fail_total,last_used_at,last_error,created_at FROM tokens ORDER BY id`)
 	if err != nil {
@@ -108,13 +110,15 @@ func (p *Pool) resetIfNewDay() {
 	p.day = today
 	for _, t := range p.tokens {
 		t.UsedToday = 0
+		t.revision++
 		if t.Status == StatusExhausted {
 			t.Status = StatusActive
 		}
 	}
-	p.store.Async(func(tx *sql.Tx) {
-		store.ExecTx(tx, `UPDATE tokens SET used_today=0, used_date=?,
+	p.store.AsyncChecked(func(tx *sql.Tx) error {
+		_, err := tx.Exec(`UPDATE tokens SET used_today=0, used_date=?,
 			status=CASE WHEN status='exhausted' THEN 'active' ELSE status END`, today)
+		return err
 	})
 	p.notify()
 }
@@ -155,10 +159,22 @@ func (p *Pool) Acquire(ctx context.Context, exclude map[int64]bool) (*Token, err
 	timer := time.NewTimer(p.cfg.QueueTimeout)
 	defer timer.Stop()
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		p.mu.Lock()
+		if err := ctx.Err(); err != nil {
+			p.mu.Unlock()
+			return nil, err
+		}
 		p.resetIfNewDay()
 		t, busy := p.pick(exclude)
 		if t != nil {
+			if err := ctx.Err(); err != nil {
+				p.mu.Unlock()
+				return nil, err
+			}
+			p.reservations[t]++
 			t.Inflight++
 			t.LastUsedAt = time.Now().Unix()
 			p.mu.Unlock()
@@ -167,12 +183,18 @@ func (p *Pool) Acquire(ctx context.Context, exclude map[int64]bool) (*Token, err
 		wake := p.wake
 		p.mu.Unlock()
 		if !busy {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			return nil, ErrNoToken
 		}
 		select {
 		case <-wake:
 		case <-time.After(time.Second):
 		case <-timer.C:
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			return nil, ErrBusy
 		case <-ctx.Done():
 			return nil, ctx.Err()
@@ -183,7 +205,17 @@ func (p *Pool) Acquire(ctx context.Context, exclude map[int64]bool) (*Token, err
 func (p *Pool) Release(t *Token, out Outcome, msg string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	t.Inflight--
+	if t == nil || p.reservations[t] == 0 {
+		return
+	}
+	p.reservations[t]--
+	if p.reservations[t] == 0 {
+		delete(p.reservations, t)
+	}
+	if t.Inflight > 0 {
+		t.Inflight--
+	}
+	t.revision++
 	now := time.Now().Unix()
 	switch out {
 	case OutOK:
@@ -202,16 +234,22 @@ func (p *Pool) Release(t *Token, out Outcome, msg string) {
 		t.FailTotal++
 		t.LastError = truncate(msg, 300)
 	}
-	p.persist(t)
+	for _, current := range p.tokens {
+		if current == t {
+			p.persist(t)
+			break
+		}
+	}
 	p.notify()
 }
 
 func (p *Pool) persist(t *Token) {
 	used, day, status, st, ft, lu, le := t.UsedToday, p.day, t.Status, t.SuccessTotal, t.FailTotal, t.LastUsedAt, t.LastError
 	id := t.ID
-	p.store.Async(func(tx *sql.Tx) {
-		store.ExecTx(tx, `UPDATE tokens SET used_today=?,used_date=?,status=?,success_total=?,fail_total=?,
+	p.store.AsyncChecked(func(tx *sql.Tx) error {
+		_, err := tx.Exec(`UPDATE tokens SET used_today=?,used_date=?,status=?,success_total=?,fail_total=?,
 			last_used_at=?,last_error=? WHERE id=?`, used, day, status, st, ft, lu, le, id)
+		return err
 	})
 }
 
@@ -238,7 +276,8 @@ func (p *Pool) Get(id int64) *Token {
 	defer p.mu.Unlock()
 	for _, t := range p.tokens {
 		if t.ID == id {
-			return t
+			snapshot := *t
+			return &snapshot
 		}
 	}
 	return nil
@@ -251,26 +290,38 @@ func (p *Pool) Add(values []string, name string, limit int) (int, error) {
 	for _, t := range p.tokens {
 		exist[t.Value] = true
 	}
-	added := 0
-	now := time.Now().Unix()
+	var added []*Token
+	now, day := time.Now().Unix(), p.day
 	for _, v := range values {
 		v = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(v), "Bearer "))
 		if v == "" || exist[v] {
 			continue
 		}
-		res, err := p.store.W.Exec(`INSERT INTO tokens(name,token,daily_limit,used_date,created_at) VALUES(?,?,?,?,?)`,
-			name, v, limit, p.day, now)
-		if err != nil {
-			return added, err
-		}
-		id, _ := res.LastInsertId()
-		p.tokens = append(p.tokens, &Token{ID: id, Name: name, Value: v, Enabled: true, Status: StatusActive,
-			DailyLimit: limit, CreatedAt: now})
+		added = append(added, &Token{Name: name, Value: v, Enabled: true, Status: StatusActive, DailyLimit: limit, CreatedAt: now})
 		exist[v] = true
-		added++
 	}
+	if len(added) == 0 {
+		return 0, nil
+	}
+	err := p.store.Write(func(tx *sql.Tx) error {
+		for _, t := range added {
+			res, err := tx.Exec("INSERT INTO tokens(name,token,daily_limit,used_date,created_at) VALUES(?,?,?,?,?)", t.Name, t.Value, t.DailyLimit, day, t.CreatedAt)
+			if err != nil {
+				return err
+			}
+			t.ID, err = res.LastInsertId()
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	p.tokens = append(p.tokens, added...)
 	p.notify()
-	return added, nil
+	return len(added), nil
 }
 
 type Patch struct {
@@ -282,62 +333,189 @@ type Patch struct {
 }
 
 func (p *Pool) Update(id int64, f Patch) bool {
+	ok, _ := p.UpdateChecked(id, f)
+	return ok
+}
+
+// updateLocked publishes mutable fields only: ID and Value of reservations never change.
+func (p *Pool) updateLocked(t *Token, f Patch) error {
+	next, day := *t, p.day
+	if f.Name != nil {
+		next.Name = *f.Name
+	}
+	if f.Enabled != nil {
+		next.Enabled = *f.Enabled
+	}
+	if f.DailyLimit != nil {
+		next.DailyLimit = *f.DailyLimit
+	}
+	if f.Status != nil {
+		next.Status = *f.Status
+		next.Cooldown = 0
+	}
+	if f.ResetUsage {
+		next.UsedToday = 0
+	}
+	err := p.store.Write(func(tx *sql.Tx) error {
+		_, err := tx.Exec("UPDATE tokens SET name=?,enabled=?,daily_limit=?,status=?,used_today=?,used_date=? WHERE id=?", next.Name, next.Enabled, next.DailyLimit, next.Status, next.UsedToday, day, next.ID)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	t.Name, t.Enabled, t.DailyLimit = next.Name, next.Enabled, next.DailyLimit
+	t.Status, t.Cooldown, t.UsedToday = next.Status, next.Cooldown, next.UsedToday
+	t.revision++
+	p.notify()
+	return nil
+}
+
+func (p *Pool) UpdateChecked(id int64, f Patch) (bool, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for _, t := range p.tokens {
-		if t.ID != id {
+		if t.ID == id {
+			if err := p.updateLocked(t, f); err != nil {
+				return false, err
+			}
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// UpdateManyChecked applies one control-plane patch atomically. Missing IDs are ignored,
+// duplicate IDs are counted once, and in-memory snapshots publish only after commit.
+func (p *Pool) UpdateManyChecked(ids []int64, f Patch) (int, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	wanted := make(map[int64]bool, len(ids))
+	for _, id := range ids {
+		wanted[id] = true
+	}
+	staged := make([]struct {
+		current *Token
+		next    Token
+	}, 0, len(wanted))
+	for _, t := range p.tokens {
+		if !wanted[t.ID] {
 			continue
 		}
+		next := *t
 		if f.Name != nil {
-			t.Name = *f.Name
+			next.Name = *f.Name
 		}
 		if f.Enabled != nil {
-			t.Enabled = *f.Enabled
+			next.Enabled = *f.Enabled
 		}
 		if f.DailyLimit != nil {
-			t.DailyLimit = *f.DailyLimit
+			next.DailyLimit = *f.DailyLimit
 		}
 		if f.Status != nil {
-			t.Status = *f.Status
-			t.Cooldown = 0
+			next.Status, next.Cooldown = *f.Status, 0
 		}
 		if f.ResetUsage {
-			t.UsedToday = 0
+			next.UsedToday = 0
 		}
-		name, en, lim := t.Name, t.Enabled, t.DailyLimit
-		p.store.Async(func(tx *sql.Tx) {
-			store.ExecTx(tx, `UPDATE tokens SET name=?,enabled=?,daily_limit=? WHERE id=?`, name, en, lim, id)
-		})
-		p.persist(t)
-		p.notify()
-		return true
+		staged = append(staged, struct {
+			current *Token
+			next    Token
+		}{t, next})
 	}
-	return false
+	if len(staged) == 0 {
+		return 0, nil
+	}
+	if err := p.store.Write(func(tx *sql.Tx) error {
+		for _, item := range staged {
+			if _, err := tx.Exec("UPDATE tokens SET name=?,enabled=?,daily_limit=?,status=?,used_today=?,used_date=? WHERE id=?", item.next.Name, item.next.Enabled, item.next.DailyLimit, item.next.Status, item.next.UsedToday, p.day, item.next.ID); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		return 0, err
+	}
+	for _, item := range staged {
+		t, n := item.current, item.next
+		t.Name, t.Enabled, t.DailyLimit = n.Name, n.Enabled, n.DailyLimit
+		t.Status, t.Cooldown, t.UsedToday = n.Status, n.Cooldown, n.UsedToday
+		t.revision++
+	}
+	p.notify()
+	return len(staged), nil
+}
+
+func (p *Pool) CompareAndSetStatus(id int64, from, to string) (bool, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, t := range p.tokens {
+		if t.ID == id && t.Status == from {
+			if err := p.updateLocked(t, Patch{Status: &to}); err != nil {
+				return false, err
+			}
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// CompareAndSetStatusSnapshot also detects same-state control edits and ABA while
+// a network check ran. The revision is in-process only; no schema change is needed.
+func (p *Pool) CompareAndSetStatusSnapshot(snapshot *Token, to string) (bool, error) {
+	if snapshot == nil {
+		return false, nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, t := range p.tokens {
+		if t.ID == snapshot.ID && t.revision == snapshot.revision && t.Status == snapshot.Status {
+			if err := p.updateLocked(t, Patch{Status: &to}); err != nil {
+				return false, err
+			}
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (p *Pool) Delete(ids []int64) int {
+	n, _ := p.DeleteChecked(ids)
+	return n
+}
+
+func (p *Pool) DeleteChecked(ids []int64) (int, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	del := map[int64]bool{}
 	for _, id := range ids {
 		del[id] = true
 	}
-	kept := p.tokens[:0]
-	n := 0
+	var kept []*Token
+	var removed []int64
 	for _, t := range p.tokens {
 		if del[t.ID] {
-			n++
-			continue
+			removed = append(removed, t.ID)
+		} else {
+			kept = append(kept, t)
 		}
-		kept = append(kept, t)
+	}
+	if len(removed) == 0 {
+		return 0, nil
+	}
+	err := p.store.Write(func(tx *sql.Tx) error {
+		for _, id := range removed {
+			if _, err := tx.Exec("DELETE FROM tokens WHERE id=?", id); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
 	}
 	p.tokens = kept
-	p.store.Async(func(tx *sql.Tx) {
-		for id := range del {
-			store.ExecTx(tx, `DELETE FROM tokens WHERE id=?`, id)
-		}
-	})
-	return n
+	p.notify()
+	return len(removed), nil
 }
 
 type Summary struct {

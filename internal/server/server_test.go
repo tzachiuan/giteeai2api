@@ -42,15 +42,15 @@ func newTestServer(t *testing.T, upstreamHandler http.HandlerFunc) (*httptest.Se
 	upSrv := httptest.NewServer(upstreamHandler)
 	dir := t.TempDir()
 	_ = os.MkdirAll(filepath.Join(dir, "images"), 0o755)
-	cfg := config.Load()
-	cfg.DataDir = dir
-	cfg.AdminPassword = "secret"
-	cfg.UpstreamBase = upSrv.URL + "/v1"
-	cfg.DailyLimit = 10
-	cfg.TokenConcurrency = 2
-	cfg.MaxRetries = 2
-	cfg.QueueTimeout = 3 * time.Second
-	cfg.UpstreamTimeout = 5 * time.Second
+	cfg := &config.Config{
+		DataDir: dir, AdminPassword: "secret", UpstreamBase: upSrv.URL + "/v1",
+		DefaultModel: "z-image-turbo", EditModel: "Qwen-Image-Edit-2511",
+		AsyncEditModels: []string{"Qwen-Image-Edit-2511"}, UpscaleModels: []string{"Real-ESRGAN"},
+		MaxSide: 2048, UpscaleMaxSide: 4096, DefaultSize: "1024x1024",
+		ModelMap: map[string]string{}, DailyLimit: 10, TokenConcurrency: 2, MaxRetries: 2,
+		QueueTimeout: 3 * time.Second, UpstreamTimeout: 5 * time.Second,
+		AsyncTaskTimeout: 5 * time.Second, AsyncPollInterval: time.Millisecond,
+	}
 
 	st := store.Open(dir)
 	p := pool.New(cfg, st)
@@ -58,6 +58,7 @@ func newTestServer(t *testing.T, upstreamHandler http.HandlerFunc) (*httptest.Se
 	ks := auth.New(cfg, st)
 	s := New(cfg, st, p, up, ks, BuildInfo{Version: "test", Commit: "0000000"})
 
+	s.downloadImage = localFixtureDownloader(upSrv)
 	srv := httptest.NewServer(s.Handler())
 	cleanup := func() {
 		srv.Close()
@@ -164,7 +165,7 @@ func TestEndToEnd(t *testing.T) {
 	}
 	json.NewDecoder(r.Body).Decode(&genRes)
 	r.Body.Close()
-	if len(genRes.Data) != 2 || genRes.OutputFormat != "jpeg" || genRes.Size != "1024x1536" || genRes.Quality != "high" {
+	if len(genRes.Data) != 2 || genRes.OutputFormat != "jpeg" || genRes.Size != "16x16" || genRes.Quality != "high" {
 		t.Fatalf("unexpected genRes: %+v", genRes)
 	}
 	rawImg, _ := base64.StdEncoding.DecodeString(genRes.Data[0].B64)
@@ -369,7 +370,7 @@ func TestImageEditsAsync(t *testing.T) {
 	if gotPrompt != "把背景换成蓝色" || gotImages != 1 {
 		t.Fatalf("unexpected forwarded form: prompt=%q images=%d", gotPrompt, gotImages)
 	}
-	if payload.Size != "512x512" {
-		t.Fatalf("expected size echo 512x512, got %q", payload.Size)
+	if payload.Size != "24x16" {
+		t.Fatalf("expected actual output size 24x16, got %q", payload.Size)
 	}
 }

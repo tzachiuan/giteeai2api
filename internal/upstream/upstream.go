@@ -3,15 +3,15 @@ package upstream
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
+	"mime"
 	"mime/multipart"
 	"net"
 	"net/http"
 	"net/textproto"
+	"net/url"
 	"strings"
 	"time"
 
@@ -39,13 +39,14 @@ func New(cfg *config.Config) *Client {
 
 // Error 上游错误，Out 决定令牌如何处置以及是否换令牌重试
 type Error struct {
-	Status int
-	Msg    string
-	Out    pool.Outcome
+	Status  int
+	Msg     string
+	Out     pool.Outcome
+	NoRetry bool // 请求可能已经执行时，禁止换令牌重放推理
 }
 
 func (e *Error) Error() string   { return fmt.Sprintf("upstream %d: %s", e.Status, e.Msg) }
-func (e *Error) Retryable() bool { return e.Out != pool.OutClient }
+func (e *Error) Retryable() bool { return !e.NoRetry && e.Out != pool.OutClient }
 
 type GenParams struct {
 	Model    string
@@ -82,72 +83,99 @@ func (g GenParams) Body() []byte {
 	return b
 }
 
-func (u *Client) Post(ctx context.Context, token, path, ctype string, body []byte) ([]byte, error) {
-	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, u.cfg.UpstreamBase+path, bytes.NewReader(body))
-	req.Header.Set("Content-Type", ctype)
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("X-Failover-Enabled", "true")
-	resp, err := u.hc.Do(req)
-	if err != nil {
-		return nil, netErr(ctx, err)
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
-	if err != nil {
-		return nil, netErr(ctx, err)
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, classify(resp.StatusCode, raw)
-	}
-	var data struct {
-		Data []struct {
-			B64 string `json:"b64_json"`
-			URL string `json:"url"`
-		} `json:"data"`
-	}
-	if err := json.Unmarshal(raw, &data); err != nil || len(data.Data) == 0 {
-		return nil, &Error{Status: 502, Msg: "upstream returned no image: " + truncate(string(raw), 200), Out: pool.OutTransient}
-	}
-	d := data.Data[0]
-	if d.B64 != "" {
-		img, err := base64.StdEncoding.DecodeString(d.B64)
-		if err != nil {
-			return nil, &Error{Status: 502, Msg: "invalid base64 from upstream", Out: pool.OutTransient}
-		}
-		return img, nil
-	}
-	if d.URL != "" {
-		return u.Download(ctx, d.URL)
-	}
-	return nil, &Error{Status: 502, Msg: "upstream returned neither b64_json nor url", Out: pool.OutTransient}
+// SubmitGeneration submits exactly one inference attempt and returns its original
+// HTTP 200 body. Parse/decode/download must happen after token accounting.
+func (u *Client) SubmitGeneration(ctx context.Context, token string, body []byte) ([]byte, error) {
+	return u.submit(ctx, token, "/images/generations", "application/json", body, MaxImageResponseBytes)
 }
 
-func (u *Client) Download(ctx context.Context, url string) ([]byte, error) {
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	resp, err := u.hc.Do(req)
+// Post is a compatibility wrapper. Any failure after HTTP 200 is non-replayable.
+func (u *Client) Post(ctx context.Context, token, path, ctype string, body []byte) ([]byte, error) {
+	raw, err := u.submit(ctx, token, path, ctype, body, MaxImageResponseBytes)
 	if err != nil {
-		return nil, netErr(ctx, err)
+		return nil, err
+	}
+	result, err := ParseImageResult(raw)
+	if err != nil {
+		return nil, completedError(err.Error())
+	}
+	if result.URL != "" {
+		return u.Download(ctx, result.URL)
+	}
+	return result.Data, nil
+}
+
+// submit never follows redirects or offers a replayable inference body.
+func (u *Client) submit(ctx context.Context, token, path, ctype string, body []byte, limit int64) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(u.cfg.UpstreamBase, "/")+path, bytes.NewReader(body))
+	if err != nil {
+		return nil, &Error{Status: 400, Msg: "invalid upstream request URL", Out: pool.OutClient, NoRetry: true}
+	}
+	req.GetBody = nil
+	req.Header.Set("Content-Type", ctype)
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("X-Failover-Enabled", "false")
+	hc := u.noRedirectClient()
+	resp, err := hc.Do(req)
+	if err != nil {
+		e := netErr(ctx, err)
+		e.NoRetry = true
+		return nil, e
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, &Error{Status: 502, Msg: fmt.Sprintf("download image failed: %d", resp.StatusCode), Out: pool.OutTransient}
+	if resp.StatusCode == http.StatusOK && resp.ContentLength > limit {
+		return nil, completedError("upstream result exceeds size limit")
 	}
-	b, err := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+	raw, readErr := readLimited(resp.Body, limit)
+	if resp.StatusCode == http.StatusOK {
+		if readErr != nil {
+			return nil, completedError("cannot read upstream result: " + readErr.Error())
+		}
+		return raw, nil
+	}
+	e := classify(resp.StatusCode, raw)
+	e.NoRetry = e.Out != pool.OutInvalid && e.Out != pool.OutQuota && e.Out != pool.OutRate
+	// A partial 403 body does not establish a complete quota rejection.
+	if readErr != nil && resp.StatusCode == http.StatusForbidden {
+		e.NoRetry = true
+	}
+	return nil, e
+}
+
+func completedError(msg string) *Error {
+	return &Error{Status: http.StatusBadGateway, Msg: msg, Out: pool.OutOK, NoRetry: true}
+}
+
+func (u *Client) noRedirectClient() *http.Client {
+	hc := *u.hc
+	hc.CheckRedirect = func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }
+	return &hc
+}
+
+// Download is the legacy safe entry point; no upstream client, cookies or auth.
+func (u *Client) Download(ctx context.Context, imageURL string) ([]byte, error) {
+	data, err := SafeDownload(ctx, imageURL, MaxImageBytes)
 	if err != nil {
-		return nil, netErr(ctx, err)
+		return nil, completedError(err.Error())
 	}
-	return b, nil
+	return data, nil
 }
 
 func (u *Client) Check(ctx context.Context, token string) error {
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u.cfg.UpstreamBase+"/models", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(u.cfg.UpstreamBase, "/")+"/models", nil)
+	if err != nil {
+		return &Error{Status: 400, Msg: "invalid upstream URL", Out: pool.OutClient, NoRetry: true}
+	}
 	req.Header.Set("Authorization", "Bearer "+token)
-	resp, err := u.hc.Do(req)
+	resp, err := u.noRedirectClient().Do(req)
 	if err != nil {
 		return netErr(ctx, err)
 	}
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	raw, err := readLimited(resp.Body, 1<<20)
+	if err != nil {
+		return netErr(ctx, err)
+	}
 	if resp.StatusCode == http.StatusOK {
 		return nil
 	}
@@ -235,61 +263,58 @@ type AsyncTask struct {
 	Cancel string
 }
 
-// SubmitAsyncEdit 提交异步改图任务（POST /async/images/edits）
+// SubmitAsyncEdit submits once; it never polls or downloads the accepted task.
 func (u *Client) SubmitAsyncEdit(ctx context.Context, token string, fields map[string]string, files []UploadFile) (*AsyncTask, error) {
+	bad := func(msg string) (*AsyncTask, error) {
+		return nil, &Error{Status: 400, Msg: msg, Out: pool.OutClient, NoRetry: true}
+	}
 	var buf bytes.Buffer
 	mw := multipart.NewWriter(&buf)
 	for k, v := range fields {
+		if strings.ContainsAny(k, "\r\n") {
+			return bad("invalid multipart field")
+		}
 		if strings.TrimSpace(v) == "" {
 			continue
 		}
 		if err := mw.WriteField(k, v); err != nil {
-			return nil, err
+			return bad("cannot encode multipart field")
 		}
 	}
 	for _, f := range files {
-		field := f.Field
+		field, name, ct := f.Field, f.Filename, f.ContentType
 		if field == "" {
 			field = "image"
 		}
-		name := f.Filename
 		if name == "" {
 			name = field
 		}
-		h := textproto.MIMEHeader{}
-		h.Set("Content-Disposition", fmt.Sprintf(`form-data; name="%s"; filename="%s"`, field, name))
-		ct := f.ContentType
 		if ct == "" {
 			ct = "application/octet-stream"
 		}
+		if strings.ContainsAny(field+name+ct, "\r\n") {
+			return bad("invalid multipart file metadata")
+		}
+		if _, _, err := mime.ParseMediaType(ct); err != nil {
+			return bad("invalid multipart content type")
+		}
+		h := textproto.MIMEHeader{}
+		h.Set("Content-Disposition", mime.FormatMediaType("form-data", map[string]string{"name": field, "filename": name}))
 		h.Set("Content-Type", ct)
 		pw, err := mw.CreatePart(h)
 		if err != nil {
-			return nil, err
+			return bad("cannot encode multipart file")
 		}
-		if _, err := pw.Write(f.Data); err != nil {
-			return nil, err
+		if _, err = pw.Write(f.Data); err != nil {
+			return bad("cannot encode multipart file")
 		}
 	}
 	if err := mw.Close(); err != nil {
+		return bad("cannot finish multipart request")
+	}
+	raw, err := u.submit(ctx, token, "/async/images/edits", mw.FormDataContentType(), buf.Bytes(), 8<<20)
+	if err != nil {
 		return nil, err
-	}
-
-	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, u.cfg.UpstreamBase+"/async/images/edits", &buf)
-	req.Header.Set("Content-Type", mw.FormDataContentType())
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("X-Failover-Enabled", "true")
-	resp, err := u.hc.Do(req)
-	if err != nil {
-		return nil, netErr(ctx, err)
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
-	if err != nil {
-		return nil, netErr(ctx, err)
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, classify(resp.StatusCode, raw)
 	}
 	var t struct {
 		TaskID string `json:"task_id"`
@@ -299,55 +324,137 @@ func (u *Client) SubmitAsyncEdit(ctx context.Context, token string, fields map[s
 			Cancel string `json:"cancel"`
 		} `json:"urls"`
 	}
-	if err := json.Unmarshal(raw, &t); err != nil || t.TaskID == "" || t.URLs.Get == "" {
-		return nil, &Error{Status: 502, Msg: "invalid async task response: " + truncate(string(raw), 200), Out: pool.OutTransient}
+	if err := json.Unmarshal(raw, &t); err != nil || strings.TrimSpace(t.TaskID) == "" || t.URLs.Get == "" {
+		return nil, completedError("invalid async task response")
 	}
-	return &AsyncTask{ID: t.TaskID, Status: t.Status, Poll: t.URLs.Get, Cancel: t.URLs.Cancel}, nil
+	poll, err := u.pollURL(t.URLs.Get)
+	if err != nil {
+		return nil, completedError("untrusted async poll URL")
+	}
+	cancelURL := ""
+	if t.URLs.Cancel != "" {
+		cancelURL, err = u.pollURL(t.URLs.Cancel)
+		if err != nil {
+			return nil, completedError("untrusted async cancel URL")
+		}
+	}
+	return &AsyncTask{ID: t.TaskID, Status: t.Status, Poll: poll, Cancel: cancelURL}, nil
 }
 
-// WaitAsyncImage 轮询异步任务，直到成功并返回结果图片 URL
+// pollURL allows relative URLs, but credentials may only go to the configured
+// upstream origin (scheme, hostname and effective port), never userinfo/fragments.
+func (u *Client) pollURL(raw string) (string, error) {
+	base, err := url.Parse(strings.TrimRight(u.cfg.UpstreamBase, "/") + "/")
+	if err != nil || !validOriginURL(base) {
+		return "", errors.New("invalid upstream origin")
+	}
+	ref, err := url.Parse(raw)
+	if err != nil || strings.TrimSpace(raw) == "" || ref.User != nil || ref.Fragment != "" || ref.Opaque != "" {
+		return "", errors.New("invalid poll URL")
+	}
+	resolved := base.ResolveReference(ref)
+	if !validOriginURL(resolved) || !strings.EqualFold(base.Scheme, resolved.Scheme) || !strings.EqualFold(base.Hostname(), resolved.Hostname()) || effectivePort(base) != effectivePort(resolved) {
+		return "", errors.New("poll URL origin mismatch")
+	}
+	return resolved.String(), nil
+}
+func validOriginURL(u *url.URL) bool {
+	return u != nil && (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != "" && u.User == nil && u.Opaque == "" && u.Fragment == ""
+}
+func effectivePort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	if u.Scheme == "https" {
+		return "443"
+	}
+	return "80"
+}
+
+// WaitAsyncImage retries only transient GET failures on this same accepted task.
+// Three consecutive failed GETs exhaust the retry budget; no POST occurs here.
 func (u *Client) WaitAsyncImage(ctx context.Context, token, pollURL string, interval time.Duration) (string, error) {
+	target, err := u.pollURL(pollURL)
+	if err != nil {
+		return "", completedError("untrusted async poll URL")
+	}
 	if interval <= 0 {
 		interval = 5 * time.Second
 	}
+	failures := 0
+	hc := u.noRedirectClient()
 	for {
-		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, pollURL, nil)
-		req.Header.Set("Authorization", "Bearer "+token)
-		resp, err := u.hc.Do(req)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 		if err != nil {
-			return "", netErr(ctx, err)
+			return "", completedError("invalid async poll request")
 		}
-		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			return "", classify(resp.StatusCode, raw)
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, doErr := hc.Do(req)
+		var raw []byte
+		status := 0
+		if doErr == nil {
+			status = resp.StatusCode
+			raw, doErr = readLimited(resp.Body, 1<<20)
+			resp.Body.Close()
+		}
+		if doErr != nil || status == http.StatusTooManyRequests || status >= 500 {
+			failures++
+			if ctx.Err() != nil {
+				e := netErr(ctx, ctx.Err())
+				e.NoRetry = true
+				return "", e
+			}
+			if failures >= 3 {
+				return "", completedError("async poll transient retry budget exhausted")
+			}
+			if err := waitInterval(ctx, interval); err != nil {
+				return "", err
+			}
+			continue
+		}
+		if status != http.StatusOK {
+			e := classify(status, raw)
+			e.NoRetry = true
+			return "", e
 		}
 		var t struct {
 			Status string `json:"status"`
 			Output struct {
 				FileURL string `json:"file_url"`
 			} `json:"output"`
-			Error json.RawMessage `json:"error"`
-			Msg   string          `json:"message"`
 		}
-		_ = json.Unmarshal(raw, &t)
+		if err := json.Unmarshal(raw, &t); err != nil {
+			return "", completedError("invalid async poll JSON")
+		}
 		switch t.Status {
 		case "success":
 			if t.Output.FileURL == "" {
-				return "", &Error{Status: 502, Msg: "async task succeeded without file_url", Out: pool.OutTransient}
+				return "", completedError("async task succeeded without file_url")
 			}
+			// The returned URL is untrusted: the caller must use SafeDownload.
 			return t.Output.FileURL, nil
 		case "failure", "cancelled", "canceled":
-			msg := strings.TrimSpace(extractMsg(raw))
-			if msg == "" {
-				msg = "async task " + t.Status
-			}
-			return "", &Error{Status: 502, Msg: msg, Out: pool.OutTransient}
+			return "", completedError("async task " + t.Status)
+		case "pending", "waiting", "queued", "running", "processing", "submitted", "created", "in_progress":
+			failures = 0
+		default:
+			return "", completedError("unknown async task status")
 		}
-		select {
-		case <-ctx.Done():
-			return "", netErr(ctx, ctx.Err())
-		case <-time.After(interval):
+		if err := waitInterval(ctx, interval); err != nil {
+			return "", err
 		}
+	}
+}
+
+func waitInterval(ctx context.Context, interval time.Duration) error {
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		e := netErr(ctx, ctx.Err())
+		e.NoRetry = true
+		return e
+	case <-timer.C:
+		return nil
 	}
 }
